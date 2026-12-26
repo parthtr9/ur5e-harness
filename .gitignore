@@ -1,0 +1,25 @@
+.venv/
+__pycache__/
+*.pyc
+*.egg-info/
+.pytest_cache/
+build/
+
+# poses taught in URSim; personal scratch, never used on the real arms
+poses.sim.yaml
+
+# raw calibration images
+calibration/*-views/
+calibration/*-auto/
+
+# motions recorded against URSim
+motions.sim/
+
+# what a build in progress has seen and done
+calibration/build.json
+calibration/build.new
+calibration/build_two.json
+calibration/build_two.new
+
+# what a run said
+logs/

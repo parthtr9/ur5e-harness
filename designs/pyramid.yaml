@@ -1,0 +1,11 @@
+# A stepped pyramid wall, 2 studs wide: three 2x4 bricks, two on top, then one.
+# at: [column, row] of the brick's first stud. Columns run from the right arm toward the left arm, rows away from
+# the camera pole. Bricks are 4 studs along the columns and 2 along the rows.
+name: pyramid wall
+bricks:
+  - {at: [16, 15], layer: 0}
+  - {at: [20, 15], layer: 0}
+  - {at: [24, 15], layer: 0}
+  - {at: [18, 15], layer: 1}
+  - {at: [22, 15], layer: 1}
+  - {at: [20, 15], layer: 2}

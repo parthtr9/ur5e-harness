@@ -1,0 +1,65 @@
+# arms.yaml: the one place each UR5e is described.
+#
+# EXAMPLE VALUES: the serials, IPs, camera and gripper ids below are made up. Put in your own; a robot whose
+# serial doesn't match is refused, so these can't move a real arm by accident.
+#
+# Arm names are the keys under `arms:`. Every command takes them
+# (./ur status left). If you rename one, rename it in poses.yaml too.
+#
+# `enabled` decides which arms a command uses when you don't name one.
+# In simulation (./ur --sim ...) every arm is available, enabled or not.
+
+defaults:                 # every arm gets these unless it overrides them
+  # Speeds a move uses when it doesn't ask for any.
+  joint_speed: 0.5        # rad/s    (leading joint)
+  joint_accel: 0.8        # rad/s^2
+  linear_speed: 0.10      # m/s      (TCP)
+  linear_accel: 0.5       # m/s^2
+  # Hard caps. A move that asks for more is refused, not clamped.
+  max_joint_speed: 1.0    # rad/s    (UR5e can do 3.14)
+  max_joint_accel: 2.0    # rad/s^2
+  max_linear_speed: 0.25  # m/s
+  max_linear_accel: 1.5   # m/s^2
+  rtde_frequency: 500     # Hz (UR5e maximum)
+  # Floor: the arm's surface must stay this far above the base's mounting surface
+  # (the table), anywhere along a joint move, a played-back motion or a stream.
+  # Measured on UR's collision model of the arm, not on the joint centres. The
+  # gripper is included through each arm's tool_length. null turns the check off (wall or ceiling mounts).
+  min_height: 0.03        # m
+
+arms:                     # left / right as seen standing at the workstation
+  left:
+    enabled: true
+    serial: "20180000001"    # checked on every connection: a swapped IP or cable is refused
+    ip: 192.168.20.2         # as set on its pendant: Settings > System > Network
+    interface: Ethernet 2    # Windows laptop: this arm has its own adapter
+    sim_ip: 192.168.56.101   # its URSim stand-in (./ur sim up)
+    tool_length: 0.16        # m past the flange; `ur touch` measured 0.1506 on 2026-12-23
+    min_height: 0.045        # the table is up to 15 mm above this base (measured 2026-12-23), plus 30
+    camera: "100000000002"   # wrist D405
+    gripper: GRIPLEFT        # USB adapter of its DH PGEA-50-26
+    # Optional. Leave unset to use the TCP / payload from the pendant's installation.
+    # tcp: [0, 0, 0.15, 0, 0, 0]                 # m and rad (axis-angle), from the flange
+    # payload: {mass: 1.2, cog: [0, 0, 0.05]}    # kg and m, from the flange
+
+  right:
+    enabled: true
+    serial: "20220000002"
+    ip: 192.168.20.3
+    interface: Ethernet 3
+    sim_ip: 192.168.56.102
+    tool_length: 0.16        # `ur touch` measured 0.1482 on 2026-12-23
+    min_height: 0.038        # the table is up to 8 mm above this base (measured 2026-12-23), plus 30
+    camera: "100000000003"
+    gripper: GRIPRIGHT
+
+network:                  # Linux laptop only: the laptop side of the robot network (./ur net up)
+  interface: eth0         # wired port the arms (or their switch) plug into
+  host_ip: 192.168.20.100/24
+  profile: ur5e           # NetworkManager profile name `./ur net up` creates
+
+sim:
+  image: universalrobots/ursim_e-series:5.26.3   # sim/seed/ matches this version
+  network: urcell-sim
+  subnet: 192.168.56.0/24
+  web_port: 6080          # pendant of the 1st arm at http://localhost:6080/vnc.html, 2nd at 6081, ...

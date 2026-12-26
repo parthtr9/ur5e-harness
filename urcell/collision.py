@@ -1,0 +1,431 @@
+"""The collision map: where both arms, their grippers and cameras, and the overhead camera's pole are,
+and how close they come to each other.
+
+Everything is a capsule (a line with a thickness) in the bench frame both calibrations share:
+origin at the calibration board's first corner, x toward the left arm, z up.
+
+Three layers use it, so a move typed here, a script and a policy are all covered:
+
+  before a move   Arm.move_joints, move_linear and Cell.move_joints refuse a path that comes
+                  within PLAN_GAP of anything. Two arms moved together are checked for every
+                  combination of their positions, so it holds whichever arm runs ahead.
+  while moving    Arm.poll and Streamer.send look at both arms' live positions and speeds, work
+                  out where they would come to rest if they braked now, and stop at STOP_GAP.
+  on its own      `ur guard` watches from a separate process and stops both arms through their
+                  dashboards, whoever is driving them (raw ur_rtde calls and pendant programs too).
+
+It knows only what is listed here. Not people, not cables, not things put on the table. The
+table itself is the floor check's job (min_height in arms.yaml).
+
+Arm shapes: fitted to Universal Robots' UR5e collision meshes. They cover the joint housings fully;
+along the upper arm the mesh is a hull that also fills the empty space beside the tube, which
+these leave out.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import TYPE_CHECKING, Mapping
+
+import numpy as np
+
+from .kinematics import A as LINK_A, ALPHA, D as LINK_D
+
+if TYPE_CHECKING:
+    from .config import Config
+
+PLAN_GAP = 0.05          # m, closest a planned path may come to anything
+STOP_GAP = 0.03          # m, closest the arms may come to anything, braking included
+LATENCY = 0.04           # s between reading the arms and the brakes acting
+BRAKE = 2.0              # rad/s^2, how hard a stop brakes a joint (stopJ)
+OWN_GAP = 0.3            # an arm's tool may come this fraction of the gap to its own links
+STEP = np.radians(3.0)   # joint spacing of the positions checked along a path
+SCENE = Path(__file__).resolve().parent.parent / "calibration" / "scene.json"
+
+# name, thickness (radius, m). Links first, then what is mounted on the flange.
+PARTS = ("base", "shoulder", "upper arm", "elbow", "forearm", "wrist 1", "wrist 2", "wrist 3",
+         "gripper", "fingers", "wrist camera", "held object")
+RADII = np.array([0.076, 0.070, 0.072, 0.070, 0.066, 0.058, 0.058, 0.046, 0.060, 0.035, 0.050, 0.020])
+TOOL = slice(8, 12)
+# The controller keeps the arm from folding into itself, but knows nothing of the tool.
+SELF_PAIRS = [(i, j) for i in range(8, 12) for j in range(0, 5)]
+
+
+@dataclass
+class Tool:
+    """What is on one arm's flange, in the flange frame."""
+    tip: float                      # m from the flange to the fingertips
+    camera: np.ndarray              # the wrist camera's position
+    held: np.ndarray | None = None  # the two ends (2, 3) of what the jaws hold
+
+
+def _frames(q: np.ndarray) -> np.ndarray:
+    """(B, 7, 4, 4): the base and every joint's frame for a batch of configurations."""
+    q = np.atleast_2d(np.asarray(q, float))
+    out = np.empty((len(q), 7, 4, 4))
+    out[:, 0] = np.eye(4)
+    for i in range(6):
+        c, s, ca, sa = np.cos(q[:, i]), np.sin(q[:, i]), np.cos(ALPHA[i]), np.sin(ALPHA[i])
+        M = np.zeros((len(q), 4, 4))
+        M[:, 0] = np.stack([c, -s * ca, s * sa, LINK_A[i] * c], 1)
+        M[:, 1] = np.stack([s, c * ca, -c * sa, LINK_A[i] * s], 1)
+        M[:, 2, 1:] = sa, ca, LINK_D[i]
+        M[:, 3, 3] = 1
+        out[:, i + 1] = out[:, i] @ M
+    return out
+
+
+def capsules(q: np.ndarray, tool: Tool, T_bench_base: np.ndarray) -> np.ndarray:
+    """(B, 12, 2, 3): the two ends of every part, in the bench frame."""
+    F = _frames(q)
+    p = F[:, 1:, :3, 3]
+    z = F[:, 1, :3, 2]                                      # the shoulder's, elbow's and wrist 1's axis
+    unit = lambda v: v / np.linalg.norm(v, axis=1, keepdims=True)
+    e, up, zero = 0.04, np.array([0, 0, 0.2]), np.zeros_like(z)
+    w1, a4, a5 = p[:, 2] + 0.007 * z, unit(p[:, 4] - p[:, 3]), unit(p[:, 5] - p[:, 4])
+    on = lambda v: F[:, 6, :3, 3] + F[:, 6, :3, :3] @ np.asarray(v, float)
+    t, tip = tool, np.array([0, 0, tool.tip])
+    ends = [(zero, zero + up), (p[:, 0] - e * z, p[:, 0] + (0.138 + e) * z),
+            (p[:, 0] + 0.138 * z, p[:, 1] + 0.138 * z), (p[:, 1] + (0.138 + e) * z, p[:, 1] + (0.007 - e) * z),
+            (p[:, 1] + 0.007 * z, w1), (w1 - e * z, p[:, 3] + e * z), (p[:, 3] - e * a4, p[:, 4] + e * a4),
+            (p[:, 4] - e * a5, p[:, 5]),
+            (on([0, 0, 0]), on(tip * 0.65)), (on(tip * 0.65), on(tip - [0, 0, 0.01])), (on([0, 0, 0.02]), on(t.camera)),
+            (on(tip if t.held is None else t.held[0]), on(tip if t.held is None else t.held[1]))]
+    c = np.stack([np.stack(x, 1) for x in ends], 1)
+    return c @ T_bench_base[:3, :3].T + T_bench_base[:3, 3]
+
+
+def segment_distance(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """Distances between segments a (..., 2, 3) and b (..., 2, 3), broadcasting."""
+    d1, d2, r = a[..., 1, :] - a[..., 0, :], b[..., 1, :] - b[..., 0, :], a[..., 0, :] - b[..., 0, :]
+    dot = lambda x, y: np.einsum("...i,...i->...", x, y)
+    aa, ee, bb = dot(d1, d1), dot(d2, d2), dot(d1, d2)
+    c, f = dot(d1, r), dot(d2, r)
+    tiny = 1e-12
+    safe_a, safe_e = np.maximum(aa, tiny), np.maximum(ee, tiny)
+    den = aa * ee - bb * bb
+    s = np.where(den > 1e-9 * safe_a * safe_e, np.clip((bb * f - c * ee) / np.where(den > tiny, den, 1), 0, 1), 0.0)
+    t = np.clip((bb * s + f) / safe_e, 0, 1)
+    s = np.clip((bb * t - c) / safe_a, 0, 1)               # best s for that t; right also when either is a point
+    t = np.clip((bb * s + f) / safe_e, 0, 1)
+    gap = r + s[..., None] * d1 - t[..., None] * d2
+    return np.sqrt(dot(gap, gap))
+
+
+@dataclass
+class Near:
+    gap: float               # m between the surfaces; negative = overlapping
+    what: str                # "left gripper and right forearm"
+
+    def __str__(self) -> str:
+        if not np.isfinite(self.gap):
+            return "arms whose position isn't known (invalid numbers)"
+        return f"{self.what} {self.gap * 1000:.0f} mm apart"
+
+
+@dataclass
+class Scene:
+    bases: dict[str, np.ndarray]             # T_bench_base per arm
+    tools: dict[str, Tool]
+    obstacles: list[tuple[str, np.ndarray, float]] = field(default_factory=list)      # name, (2, 3) ends, radius
+    touching: set = field(default_factory=set)      # pairs of parts meant to touch, such as a hand taking a brick
+    _cache: dict = field(default_factory=dict, repr=False)
+
+    def parts(self, name: str, q) -> np.ndarray:
+        return capsules(q, self.tools[name], self.bases[name])
+
+    def _pairs(self, names: tuple) -> tuple:
+        """Everything that could touch: part numbers, thicknesses, labels, and whether it's an arm's own tool against itself.
+        Parts are numbered through the arms in order, then the obstacles."""
+        key = (names, tuple(self.tools[n].held is not None for n in names))
+        if key in self._cache:
+            return self._cache[key]
+        k, first, second, label, own = len(PARTS), [], [], [], []
+        real = [[i for i in range(k) if i < k - 1 or self.tools[n].held is not None] for n in names]
+        for a, n in enumerate(names):
+            for i, j in SELF_PAIRS:
+                if i in real[a]:
+                    first.append(a * k + i), second.append(a * k + j), own.append(True)
+                    label.append(f"{n} {PARTS[i]} and its own {PARTS[j]}")
+            for o, (what, _, _) in enumerate(self.obstacles):
+                for i in real[a][1:]:                           # the base doesn't move
+                    first.append(a * k + i), second.append(len(names) * k + o), own.append(False)
+                    label.append(f"{n} {PARTS[i]} and {what}")
+            for b in range(a + 1, len(names)):
+                for i in real[a]:
+                    for j in real[b]:
+                        first.append(a * k + i), second.append(b * k + j), own.append(False)
+                        label.append(f"{n} {PARTS[i]} and {names[b]} {PARTS[j]}")
+        radii = np.r_[np.tile(RADII, len(names)), [r for _, _, r in self.obstacles]]
+        first, second = np.array(first), np.array(second)
+        self._cache[key] = first, second, radii[first] + radii[second], label, np.array(own)
+        return self._cache[key]
+
+    def gaps(self, paths: Mapping[str, np.ndarray], every: bool = False) -> tuple[np.ndarray, list[str], np.ndarray]:
+        """(N, pairs) gaps between surfaces, the pairs' names, and which are an arm against itself.
+        every: all combinations of the arms' positions (the first row is every arm's first), else index by index."""
+        names = tuple(n for n in self.bases if n in paths)
+        q = [np.atleast_2d(np.asarray(paths[n], float)) for n in names]
+        if every:
+            grid = np.meshgrid(*[np.arange(len(x)) for x in q], indexing="ij")
+            index = [g.ravel() for g in grid]
+        else:
+            n = max(len(x) for x in q)
+            index = [np.arange(n) if len(x) == n else np.zeros(n, int) for x in q]
+        still = np.array([e for _, e, _ in self.obstacles]).reshape(-1, 2, 3)
+        parts = [self.parts(n, x)[i] for n, x, i in zip(names, q, index)]
+        c = np.concatenate([*parts, np.broadcast_to(still, (len(index[0]), *still.shape))], 1)
+        a, b, r, label, own = self._pairs(names)
+        return segment_distance(c[:, a], c[:, b]) - r, label, own
+
+    def nearest(self, paths: Mapping[str, np.ndarray], every: bool = False) -> Near:
+        """The closest anything comes over the given positions."""
+        g, label, _ = self.gaps(paths, every)
+        i, k = np.unravel_index(int(np.argmin(g)), g.shape)
+        return Near(float(g[i, k]), label[k])
+
+    def trouble(self, paths: Mapping[str, np.ndarray], gap: float, every: bool = False, slack: float = 0.002) -> Near | None:
+        """The worst pair that ends up closer than gap, or None. The first position is where the arms are now: a pair
+        already inside the gap may stay or open up (that is how an arm gets out), but not close further."""
+        g, label, own = self.gaps(paths, every)
+        if not np.isfinite(g).all():
+            return Near(float("nan"), "unknown")      # unknown counts as unsafe
+        need = np.where(own, OWN_GAP * gap, gap)
+        if self.touching:
+            need = np.where([frozenset(s.split(" and ", 1)) in self.touching for s in label], -np.inf, need)
+        low = g.min(0)
+        bad = (low < need) & (low < g[0] - slack)
+        if not bad.any():
+            return None
+        k = int(np.argmin(np.where(bad, low - need, np.inf)))
+        return Near(float(low[k]), label[k])
+
+    def alone(self, name: str, gap: float = PLAN_GAP + 0.01):
+        """For a planner: what one arm's positions would bring too close to its own links or the pole, by the guard's own
+        rules and a little stricter, or None. A path may lead out of a spot that is too close, as with the guard."""
+        def check(path: np.ndarray) -> str | None:
+            path = np.atleast_2d(path)
+            if len(path) > 1 and np.abs(path - path[0]).max() > 1e-9:
+                near = self.trouble({name: path}, gap)
+            else:
+                g, label, own = self.gaps({name: path[:1]})
+                short = g[0] - np.where(own, OWN_GAP * gap, gap)
+                k = int(np.argmin(short))
+                near = Near(float(g[0, k]), label[k]) if short[k] < 0 else None
+            return None if near is None else str(near)
+        return check
+
+    def let_touch(self, taker: str, holder: str) -> None:
+        """Allow one arm's hand to close on what the other holds. `touching.clear()` ends it. The hand's camera is
+        included: it sits a fixed 3 cm from a brick held by its end."""
+        for part in ("gripper", "fingers", "wrist camera"):
+            self.touching.add(frozenset((f"{taker} {part}", f"{holder} held object")))
+
+    def braking(self, state: Mapping[str, tuple[np.ndarray, np.ndarray]]) -> dict[str, np.ndarray]:
+        """Where every arm goes if it brakes now. state: joints and joint speeds per arm."""
+        s = np.linspace(0, 1, 4)[:, None]
+        return {n: np.asarray(q) + s * (np.asarray(v) * LATENCY + np.asarray(v) * np.abs(v) / (2 * BRAKE))
+                for n, (q, v) in state.items()}
+
+    @staticmethod
+    def load(cfg: "Config") -> "Scene | None":
+        """From the saved calibrations, or None if they aren't all there yet."""
+        from .autocal import bench_frame
+        from .calibration import Calibration, CalibrationError
+        from .geometry import inverse
+        if not SCENE.exists():
+            return None
+        bases, tools, cameras = {}, {}, {}
+        try:
+            for name in cfg.arms:
+                c = Calibration.load(name)
+                bases[name] = inverse(bench_frame(c.T_base_board))
+                tip = float(c.tip[2]) if c.tip is not None else cfg.arm(name).tool_length
+                tools[name] = Tool(tip, c.T_flange_cam[:3, 3])
+                if c.overhead:
+                    cameras[name] = bases[name] @ c.overhead["T_base_cam"]
+        except CalibrationError:
+            return None
+        if not cameras:
+            return None
+        # Saved relative to the overhead camera that stands on the pole: right again after every calibration.
+        d = json.loads(SCENE.read_text(encoding="utf-8"))
+        C = cameras.get(d["anchor"], next(iter(cameras.values())))
+        obstacles = [(o["name"], np.asarray(o["ends"], float) @ C[:3, :3].T + C[:3, 3], float(o["radius"]))
+                     for o in d["obstacles"]]
+        return Scene(bases, tools, obstacles)
+
+
+def line(q0, q1) -> np.ndarray:
+    """Positions along a joint move, close enough together to check."""
+    q0, q1 = np.asarray(q0, float), np.asarray(q1, float)
+    n = max(2, int(np.ceil(np.abs(q1 - q0).max() / STEP)) + 1)
+    return q0 + np.linspace(0, 1, n)[:, None] * (q1 - q0)
+
+
+def enabled(cfg: "Config", sim: bool) -> bool:
+    """On for the real arms. URCELL_GUARD=0 turns it off, e.g. with one arm unplugged."""
+    return not sim and os.environ.get("URCELL_GUARD", "1") != "0" and len(cfg.arms) > 1
+
+
+class Others:
+    """Live joints of the arms this process isn't driving."""
+
+    STALE = 0.25        # s without news before an arm counts as lost
+
+    def __init__(self, cfg: "Config", names, hz: float = 125.0):
+        self.cfg, self.hz, self.rx, self.seen = cfg, hz, {}, {}
+        for n in names:
+            self._open(n)
+
+    def _open(self, name: str) -> None:
+        import rtde_receive
+        from .arm import NotReady
+        try:
+            self.rx[name] = rtde_receive.RTDEReceiveInterface(self.cfg.arm(name).host(False), self.hz)
+        except RuntimeError as e:
+            raise NotReady(f"can't see where {name} is, so it can't be avoided ({e}). If it is switched off and "
+                           "well clear, set URCELL_GUARD=0") from None
+        self.seen[name] = (None, time.monotonic())
+
+    def state(self) -> dict[str, tuple[np.ndarray, np.ndarray]]:
+        """Raises LinkDropped, with the link open again, if an arm went quiet."""
+        from .arm import LinkDropped
+        out = {}
+        for n, rx in list(self.rx.items()):
+            stamp, now = rx.getTimestamp(), time.monotonic()
+            if stamp != self.seen[n][0]:
+                self.seen[n] = (stamp, now)
+            if not rx.isConnected() or now - self.seen[n][1] > self.STALE:
+                self._open(n)
+                raise LinkDropped(f"lost sight of {n}, so everything was stopped")
+            out[n] = (np.asarray(rx.getActualQ(), float), np.asarray(rx.getActualQd(), float))
+        return out
+
+    def close(self) -> None:
+        for rx in self.rx.values():
+            try:
+                rx.disconnect()
+            except Exception:
+                pass
+        self.rx = {}
+
+
+class Guard:
+    """Keeps the arms one process drives clear of everything on the map. Made by open_arm and open_cell."""
+
+    def __init__(self, scene: Scene, driven, others: Others | None):
+        self.scene, self.driven, self.others = scene, {a.name: a for a in driven}, others
+        self.plan_gap, self.stop_gap = PLAN_GAP, STOP_GAP       # lower these for close two-arm work
+
+    @staticmethod
+    def make(cfg: "Config", driven, sim: bool) -> "Guard | None":
+        if not enabled(cfg, sim):
+            return None
+        scene = Scene.load(cfg)
+        if scene is None:
+            print("collision guard is OFF: it needs every arm calibrated (ur calibrate)", flush=True)
+            return None
+        mine = {a.name for a in driven}
+        return Guard(scene, driven, Others(cfg, [n for n in scene.bases if n not in mine]))
+
+    def state(self) -> dict[str, tuple[np.ndarray, np.ndarray]]:
+        from .arm import LinkDropped
+        out = {} if self.others is None else self.others.state()
+        lost = [n for n, arm in self.driven.items() if not arm.rx.isConnected()]
+        if lost:
+            for n in lost:
+                self.driven[n].joints()                 # opens the link again
+            raise LinkDropped(f"lost sight of {' and '.join(lost)} for a moment, so the move was stopped")
+        for n, arm in self.driven.items():
+            out[n] = (arm.joints(), np.asarray(arm.rx.getActualQd(), float))
+        return out
+
+    def check_paths(self, paths: Mapping[str, np.ndarray]) -> None:
+        """Before moving. paths: every moving arm's positions; the other arms count where they are now."""
+        from .arm import LimitError, LinkDropped
+        try:
+            state = self.state()
+        except LinkDropped:                             # nothing is moving yet: just look again
+            state = self.state()
+        now = {n: q for n, (q, _) in state.items()}
+        near = self.scene.trouble({**now, **paths}, self.plan_gap, every=True)
+        if near:
+            raise LimitError(f"refused: this move would bring {near} (needs {self.plan_gap * 1000:.0f} mm)")
+
+    def watch(self, commanded: Mapping[str, tuple[np.ndarray, np.ndarray]] | None = None) -> None:
+        """While moving: raises if braking right now would only just keep clear. commanded: joints and speeds
+        about to be sent, used instead of the measured ones. The caller stops its arm."""
+        from .arm import MotionError
+        near = self.scene.trouble(self.scene.braking({**self.state(), **(commanded or {})}), self.stop_gap, slack=0.001)
+        if near:
+            raise MotionError(f"stopped to avoid a collision: {near} even when braking now")
+
+    def close(self) -> None:
+        if self.others:
+            self.others.close()
+
+
+def patrol(cfg: "Config", seconds: float | None = None, log=print) -> int:
+    """`ur guard`: watch every arm from outside and stop them all, whoever is driving. Returns how often it had to."""
+    from .arm import LinkDropped, NotReady
+    from .dashboard import Dashboard
+    scene = Scene.load(cfg)
+    if scene is None:
+        raise NotReady("the collision map needs every arm calibrated: ur calibrate")
+    names, stops, t0, said = list(scene.bases), 0, time.monotonic(), 0.0
+    dash = {n: Dashboard(cfg.arm(n).host(False)) for n in names}
+    others = Others(cfg, names)
+
+    def halt(why: str) -> None:
+        for n, d in dash.items():
+            try:
+                d.stop()
+            except Exception as e:
+                log(f"could not stop {n}: {e}")
+        log(f"STOPPED both arms: {why}")
+    try:
+        while seconds is None or time.monotonic() - t0 < seconds:
+            try:
+                state = others.state()
+            except LinkDropped as e:
+                stops += 1
+                halt(str(e))
+                continue
+            near = scene.trouble(scene.braking(state), STOP_GAP, slack=0.001)
+            if near:
+                stops += 1
+                halt(str(near))
+                time.sleep(0.5)
+            if time.monotonic() - said > 1.0:
+                said = time.monotonic()
+                log(f"closest: {scene.nearest({n: q for n, (q, _) in state.items()})}")
+            time.sleep(0.004)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        others.close()
+        for d in dash.values():
+            d.close()
+    return stops
+
+
+def draw(scene: Scene, joints: Mapping[str, np.ndarray], image: np.ndarray, T_bench_cam: np.ndarray, optics) -> np.ndarray:
+    """The map drawn over the overhead picture, to see that it matches."""
+    import cv2
+    from .geometry import apply, inverse
+    out, colours = image.copy(), {n: c for n, c in zip(scene.bases, ((80, 220, 80), (255, 170, 60)))}
+    items = [(ends, r, colours[n]) for n, q in joints.items() for ends, r in zip(scene.parts(n, q)[0][:11], RADII)]
+    items += [(ends, r, (60, 60, 255)) for _, ends, r in scene.obstacles]
+    for ends, r, colour in items:
+        p = apply(inverse(T_bench_cam), ends[0] + np.linspace(0, 1, 60)[:, None] * (ends[1] - ends[0]))
+        p = p[p[:, 2] > 0.12]
+        for x, y, z in p:
+            u = (int(x / z * optics.fx + optics.cx), int(y / z * optics.fy + optics.cy))
+            if abs(u[0]) < 4000 and abs(u[1]) < 4000:
+                cv2.circle(out, u, max(1, int(r / z * optics.fx)), colour, 1, cv2.LINE_AA)
+    return out

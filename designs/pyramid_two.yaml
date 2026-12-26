@@ -1,0 +1,10 @@
+# The same stepped pyramid wall as pyramid.yaml, shared by both arms: three bricks each, in turn.
+# It grows from the middle outward, so no brick ever has to go down between two others.
+name: pyramid wall, two arms
+bricks:
+  - {at: [20, 15], layer: 0, arm: left}
+  - {at: [16, 15], layer: 0, arm: right}
+  - {at: [24, 15], layer: 0, arm: left}
+  - {at: [18, 15], layer: 1, arm: right}
+  - {at: [22, 15], layer: 1, arm: left}
+  - {at: [20, 15], layer: 2, arm: right}
