@@ -1,0 +1,16 @@
+# A wall 12 studs long and four layers high with a red stripe; the second and last layers end in 2x2s.
+name: striped wall
+bricks:
+  - {at: [0, 0], layer: 0, colour: brown}
+  - {at: [4, 0], layer: 0, colour: brown}
+  - {at: [8, 0], layer: 0, colour: brown}
+  - {at: [0, 0], layer: 1, size: [2, 2], colour: blue}
+  - {at: [2, 0], layer: 1, colour: red}
+  - {at: [6, 0], layer: 1, colour: red}
+  - {at: [10, 0], layer: 1, size: [2, 2], colour: blue}
+  - {at: [0, 0], layer: 2, colour: brown}
+  - {at: [4, 0], layer: 2, colour: brown}
+  - {at: [8, 0], layer: 2, colour: brown}
+  - {at: [0, 0], layer: 3, size: [2, 2], colour: blue}
+  - {at: [10, 0], layer: 3, size: [2, 2], colour: blue}
+  - {at: [4, 0], layer: 3, colour: yellow, or: [red]}

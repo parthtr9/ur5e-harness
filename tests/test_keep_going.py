@@ -16,7 +16,7 @@ def run(tmp_path):
         (tmp_path / "n").write_text("0")
         stops = []
         code = K.run([sys.executable, str(f)], ["h"], log=tmp_path / "logs" / "l.log", stop=stops.append,
-                     check=kw.pop("check", lambda h: None), pause=0.0, silent=kw.pop("silent", 5.0), starting=kw.pop("starting", 20.0))
+                     check=kw.pop("check", lambda h: None), pause=0.0, warn=0.0, silent=kw.pop("silent", 5.0), starting=kw.pop("starting", 20.0))
         return code, len(stops), (tmp_path / "logs" / "l.log").read_text()
     return go
 
@@ -110,3 +110,20 @@ def test_only_a_build_that_had_not_begun_starts_from_the_beginning_again(monkeyp
     a = SimpleNamespace(design=str(design), arm="left", done=None, look=True, plan_only=False, bricks=99, speed=1.0, yes=True)
     with pytest.raises(ArmError, match="went on to the arm" if starts else "nothing to go on with"):
         manip_cli.cmd_build(load_config(), a, False)
+
+
+def test_after_giving_up_on_a_brick_it_starts_once_more_from_the_notes(run):
+    """K.AGAIN is what keeps it from ever building a second model over the first when the notes are gone."""
+    code, stops, log = run("""
+        print('tries', 'anew' if '%s' in os.environ else 'kept', flush=True)
+        if n == 1: os._exit(75)
+        sys.exit(3)
+    """ % K.ANEW)
+    assert code == K.GAVE_UP and "try 1 again" in log and "try 2 again" in log and "try 3" not in log
+    assert log.count("HANDS OFF") == 1 and log.index("HANDS OFF") < log.index("by hand")          # never told to reach in before a start
+    assert [x.split()[-1] for x in log.splitlines() if " tries " in x] == ["kept", "anew", "kept"]
+
+
+def test_no_second_start_with_an_arm_that_is_not_well(run):
+    code, stops, log = run("sys.exit(3)", check=lambda h: "its safety status is PROTECTIVE_STOP")
+    assert code == 1 and "not trying again" in log and "try 1" not in log

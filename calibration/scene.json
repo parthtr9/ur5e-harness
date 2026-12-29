@@ -1,19 +1,19 @@
 {
- "about": "Things that do not move, in the overhead camera frame (m). Pole triangulated from the overhead and right wrist pictures, 2026-12-23. Radii include clamps and a cable.",
+ "about": "Things that do not move, in the overhead camera frame (m). Pole triangulated from the overhead and right wrist pictures, 2026-12-23. Radii include clamps and a cable. Camera turned 2 deg on 2026-12-25, pole unmoved: numbers turned to match.",
  "anchor": "right",
  "obstacles": [
   {
    "name": "the camera pole",
    "ends": [
     [
-     0.13,
-     0.7729,
-     1.941
+     0.135,
+     0.7813,
+     1.9373
     ],
     [
-     -0.0226,
-     -0.0195,
-     -0.1604
+     -0.0216,
+     -0.0198,
+     -0.1605
     ]
    ],
    "radius": 0.055
@@ -22,14 +22,14 @@
    "name": "the overhead camera",
    "ends": [
     [
-     -0.0405,
-     -0.0015,
-     -0.0074
+     -0.0404,
+     -0.0002,
+     -0.0078
     ],
     [
-     0.0393,
-     -0.005,
-     -0.0115
+     0.0392,
+     -0.0063,
+     -0.0111
     ]
    ],
    "radius": 0.055
@@ -39,13 +39,13 @@
    "ends": [
     [
      -0.0012,
-     -0.0065,
+     -0.0066,
      -0.0189
     ],
     [
-     -0.0137,
-     0.0263,
-     -0.0389
+     -0.0124,
+     0.0265,
+     -0.0392
     ]
    ],
    "radius": 0.045

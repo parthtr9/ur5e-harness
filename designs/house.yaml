@@ -1,0 +1,33 @@
+# Made by urcell.design: in building order, in the middle of the plate. Change the model and run it again rather than this.
+name: "stepped house"
+bricks:
+  - {at: [19, 15], layer: 0, size: [2, 2], colour: blue, arm: right}  # 1, brick 3 of the model
+  - {at: [15, 15], layer: 0, size: [4, 2], colour: brown, arm: right}  # 2, brick 1 of the model
+  - {at: [21, 15], layer: 0, size: [4, 2], colour: brown, arm: left}  # 3, brick 5 of the model
+  - {at: [11, 15], layer: 0, size: [4, 2], colour: brown, arm: right}  # 4, brick 2 of the model
+  - {at: [7, 15], layer: 0, size: [4, 2], colour: brown, arm: left}  # 5, brick 4 of the model
+  - {at: [11, 15], layer: 1, size: [4, 2], colour: yellow, arm: right}  # 6, brick 7 of the model
+  - {at: [15, 15], layer: 1, size: [4, 2], colour: brown, arm: left}  # 7, brick 6 of the model
+  - {at: [19, 15], layer: 1, size: [2, 2], colour: blue, arm: right}  # 8, brick 8 of the model
+  - {at: [21, 15], layer: 1, size: [4, 2], colour: brown, arm: left}  # 9, brick 10 of the model
+  - {at: [7, 15], layer: 1, size: [4, 2], colour: brown, arm: right}  # 10, brick 9 of the model
+  - {at: [21, 15], layer: 2, size: [4, 2], colour: brown, arm: left}  # 11, brick 15 of the model
+  - {at: [19, 15], layer: 2, size: [2, 2], colour: blue, arm: right}  # 12, brick 13 of the model
+  - {at: [15, 15], layer: 2, size: [4, 2], colour: brown, arm: left}  # 13, brick 11 of the model
+  - {at: [11, 15], layer: 2, size: [4, 2], colour: yellow, arm: right}  # 14, brick 12 of the model
+  - {at: [7, 15], layer: 2, size: [4, 2], colour: brown, arm: left}  # 15, brick 14 of the model
+  - {at: [11, 15], layer: 3, size: [4, 2], colour: brown, arm: right}  # 16, brick 17 of the model
+  - {at: [15, 15], layer: 3, size: [4, 2], colour: brown, arm: left}  # 17, brick 16 of the model
+  - {at: [19, 15], layer: 3, size: [2, 2], colour: blue, arm: right}  # 18, brick 18 of the model
+  - {at: [7, 15], layer: 3, size: [4, 2], colour: red, arm: right}  # 19, brick 19 of the model
+  - {at: [21, 15], layer: 3, size: [4, 2], colour: red, arm: left}  # 20, brick 20 of the model
+  - {at: [13, 14], layer: 4, size: [2, 4], colour: brown, arm: right}  # 21, brick 21 of the model
+  - {at: [9, 15], layer: 4, size: [4, 2], colour: red, arm: left}  # 22, brick 23 of the model
+  - {at: [15, 15], layer: 4, size: [4, 2], colour: brown, arm: right}  # 23, brick 22 of the model
+  - {at: [19, 15], layer: 4, size: [4, 2], colour: red, arm: left}  # 24, brick 24 of the model
+  - {at: [15, 14], layer: 5, size: [2, 4], colour: brown, arm: right}  # 25, brick 25 of the model
+  - {at: [17, 15], layer: 5, size: [4, 2], colour: red, arm: left}  # 26, brick 27 of the model
+  - {at: [11, 15], layer: 5, size: [4, 2], colour: red, arm: right}  # 27, brick 26 of the model
+  - {at: [17, 14], layer: 6, size: [2, 4], colour: red, arm: left}  # 28, brick 28 of the model
+  - {at: [13, 15], layer: 6, size: [4, 2], colour: red, arm: right}  # 29, brick 29 of the model
+  - {at: [15, 14], layer: 7, size: [2, 4], colour: red, arm: right}  # 30, brick 30 of the model

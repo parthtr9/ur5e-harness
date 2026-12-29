@@ -245,6 +245,63 @@ def test_a_cable_plug_is_replaced_by_a_spare(tmp_path):
         right.look_round(design[1], [plug])
 
 
+def test_one_gives_up_and_the_other_ends_cleanly(tmp_path):
+    shared = world()
+    go, b, notes = crew(shared, tmp_path)
+    aside = []
+    for n, x in b.items():
+        x.aside = lambda n=n, x=x: aside.append(n) or x.look(HOME[n], x.plate.yaw, 0, 0.21, "Away from the plate")
+        x.mends = 1
+    b["left"].press_top = lambda *a: b["left"].rise() or (_ for _ in ()).throw(U.Astray("made to fail", 0.0017))
+    b["left"].see_on = lambda *a: (_ for _ in ()).throw(U.Missing("there is no brick there"))
+    with pytest.raises(U.GaveUp, match="brick 1: made to fail.*something is there"):
+        go()
+    assert not b["left"].turns.guard.halt.is_set() and sorted(aside) == ["left", "right"]          # no alarm: both went home
+    assert not shared["both over"] and notes.tries == {} and 1 <= b["left"].turns.tries[0] <= W.MENDS + 1
+    again = crew(shared, tmp_path, resume=True)[2]
+    assert again.arms["left"]["hand"][0::2] == ("astray", 0) and again.arms["left"]["used"] and len(again.arms["left"]["loose"]) == 2
+
+
+def test_a_moved_plate_or_camera_ends_it():
+    assert "where it should be" in W.check_plate((0.001, 0.002), False) and "can't check" in W.check_plate(None, True)
+    for shift, built, why in (((0.012, 0.0), True, "12 mm"), ((0.001, 0.035), False, "2.0 deg"), (None, False, "whole plate")):
+        with pytest.raises(U.BuildError, match=why):
+            W.check_plate(shift, built)
+
+
+def test_which_loose_brick_is_for_which(tmp_path):
+    a, b = Loose(np.zeros(2), 0.0, 1.0, "red"), Loose(np.ones(2), 0.0, 1.0, "blue")
+    notes = SimpleNamespace(arms={"left": dict(loose=[a, b], hand=None, used=False)}, redo=set())
+    assert W.fetched(notes, "left", [3, 5]) == [a, b] and len(W.fetched(notes, "left", [3, 5, 7])) == 2
+    notes.arms["left"].update(hand=("astray", None, 3), used=True)
+    assert W.fetched(notes, "left", [3, 5, 7]) == [None, a, b]
+    notes.arms["left"].update(hand=None, used=False)
+    notes.redo = {3, 5}
+    assert W.fetched(notes, "left", [3, 5, 7]) == [None, None, a]
+
+
+def test_going_over_the_model(tmp_path):
+    from urcell.vision import VisionError
+    shared = world()
+    go, b, notes = crew(shared, tmp_path)
+    go()
+    left, design = b["left"], b["left"].turns.design
+    assert W.on_top(design, set(range(6))) == [5] and W.on_top(design, {0, 1, 2, 3}) == [2, 3]
+    left.turns.guard.drive("left")
+    at = lambda brick, d=(0, 0), colour=None: Loose(left.grid.at(*brick.middle) + d, YAW, 0.9, colour)
+    left.see_on = lambda brick, want, top: at(brick)
+    left.p.arm.layer = 0
+    assert W.go_over(left, [5]) == {5: (W.FINE, "")}
+    left.see_on = lambda brick, want, top: at(brick, (0.008, 0))
+    assert W.go_over(left, [5])[5][0] == W.WRONG and "8 mm beside" in W.go_over(left, [5])[5][1]
+    left.see_on = lambda *a: (_ for _ in ()).throw(VisionError("that isn't a 2x4 brick"))
+    assert W.go_over(left, [5])[5][0] == W.UNSURE                    # felt at the right height all the same
+    shared["placed"][5]["sunk"] = 0.0
+    assert W.go_over(left, [5])[5] == (W.WRONG, "the camera can't tell: that isn't a 2x4 brick") or "top is" in W.go_over(left, [5])[5][1]
+    shared["placed"].pop()
+    assert W.go_over(left, [5])[5] == (W.WRONG, "there is nothing to feel at its height")
+
+
 # ------------------------------------------------------------------------------------------- the guard by itself
 
 
@@ -378,12 +435,16 @@ def test_notes_bring_both_arms_back(tmp_path):
     assert not a.load()
     a.done = {0}
     a.arms["right"] = dict(grid=Grid(np.array([0.1, 0.2]), 0.3, 90, 0.0002, 1.0), plate_z=0.003,
-                           loose=[Loose(np.array([0.5, 0.6]), 0.1, 0.8)], hand=("held", np.eye(4) * 2, 1))
+                           loose=[Loose(np.array([0.5, 0.6]), 0.1, 0.8)], hand=("held", np.eye(4) * 2, 1), used=True,
+                           spare=[Seen(np.array([0.1, 0.1]), "red", None, (2, 2))])
+    a.arms["right"]["from"], a.tries, a.redo = {1: Loose(np.array([0.7, 0.6]), 0.1, 0.8, "red")}, {1: 2}, {1}
     a.save()
     b = W.TwoNotes(cals, design, f)
     assert b.load() and b.done == {0} and list(b.arms) == ["right"]
     state, T, k = b.arms["right"]["hand"]
     assert state == "held" and k == 1 and np.array_equal(T, np.eye(4) * 2)
+    me = b.arms["right"]
+    assert me["used"] and me["from"][1].center[0] == 0.7 and me["spare"][0][1:] == ("red", None, (2, 2)) and b.tries == {1: 2} and b.redo == {1}
     assert np.allclose(b.arms["right"]["grid"].at(3, 4), a.arms["right"]["grid"].at(3, 4))
     assert not W.TwoNotes({**cals, "left": cal(3)}, design, f).load() and not W.TwoNotes(cals, design[:1], f).load()
     f.write_text(json.dumps({**json.loads(f.read_text()), "time": 0}))
@@ -442,11 +503,11 @@ def test_bricks_next_to_the_plate_are_refused(bench):
         W.check_together(builders, scene, design, steps, {"left": [near] * 3, "right": [table("right", s) for s in W.BRICK_SPOTS["right"]]})
 
 
-@pytest.mark.parametrize("spot", [(0.64, -0.12), (0.70, -0.05), (0.67, -0.30), (0.61, 0.03)])
+@pytest.mark.parametrize("spot", [(0.64, -0.12), (0.70, -0.05), (0.60, -0.25), (0.61, 0.03)])
 def test_the_left_arm_reaches_its_own_side_of_the_table(bench, spot):
     builders, scene, design, steps, table = bench
     b, s = builders["left"], table("left", spot)
-    assert U.rehearse(b, [design[0]], [s]) == [0] and b.choose_view(s)
+    assert U.rehearse(b, [design[0]], [s]) == [0] and b.sight(s)
     assert W.out_of_the_way(builders, scene, design, steps, "left", s)
 
 
@@ -516,3 +577,126 @@ def test_an_arm_waiting_for_its_turn_makes_way(tmp_path):
     turns.over = lambda n: False
     b._at_plate(turns.design[1])
     assert went == ["aside", "back"] and turns.plate == "right"
+
+
+@pytest.mark.parametrize("looks", [0, 2])
+def test_only_looking_stays_only_looking(monkeypatch, looks):
+    """The program runs itself again as a worker: if that didn't hear of --looks-only, it would build."""
+    from urcell import build_two as W, keep_going
+    told = []
+    monkeypatch.delenv("URCELL_WORKER", raising=False)
+    monkeypatch.setattr(keep_going, "run", lambda command, hosts: told.append(command) or 0)
+    assert W.main([str(W.REPO_ROOT / "designs" / "house.yaml"), "--on", "1", "--look", "-y", *(["--looks-only", str(looks)] if looks else [])]) == 0
+    assert ("--looks-only" in told[0]) == bool(looks) and (not looks or told[0][told[0].index("--looks-only") + 1] == "2")
+
+
+@pytest.mark.parametrize("text, want", [("", set()), ("1,2,3", {0, 1, 2}), ("1-3,6", {0, 1, 2, 5}), ("1 2 3", {0, 1, 2})])
+def test_brick_numbers(text, want):
+    assert W.numbers(text) == want
+
+
+@pytest.mark.parametrize("text", ["0", "-3", "3-", "a", "1.5", "19-1"])
+def test_what_is_no_brick_number_is_refused(text):
+    with pytest.raises(W.BuildError):
+        W.numbers(text)
+
+
+def test_a_real_fault_counts_more_than_giving_up():
+    """The keeper starts again after giving up; not when the other arm stands somewhere with a fault."""
+    guard = SimpleNamespace(drive=lambda n: None, fault=lambda why: None, driven={n: SimpleNamespace(stop=lambda: None) for n in ("left", "right")})
+
+    def gives_up():
+        raise U.GaveUp("brick 3")
+
+    def breaks():
+        time.sleep(0.1)
+        raise MotionError("too close")
+    with pytest.raises(MotionError):
+        W.together({"left": gives_up, "right": breaks}, guard)
+
+
+def test_a_brick_seen_in_any_picture_counts_once():
+    a, b, c = (Seen(np.array(xy), "yellow", 0.0, (4, 2)) for xy in ([0.0, 0.0], [0.05, 0.0], [0.001, 0.001]))
+    assert W.merged([[a], [c, b], []]) == [a, b]
+
+
+def test_it_knows_which_way_crosses_the_other_arm():
+    a, b, guard = dots()                                             # left stands at 1.0, right at 0.0
+    assert guard.crossing("left", way(1.0, 0.0))
+    assert guard.crossing("left", way(1.0, 0.9)) is None
+    assert not guard._way                                            # asking reserves nothing
+
+
+def test_blocked_while_making_way_is_tried_again(monkeypatch):
+    """2026-12-28: the only detour home passed the other arm at 42 mm; a build with six good bricks ended there."""
+    tries, clock = [], [0.0]
+    monkeypatch.setattr(W.time, "monotonic", lambda: clock[0])
+
+    def aside():
+        tries.append(clock[0])
+        if len(tries) == 1:
+            raise LimitError("the arms block each other")
+    b = SimpleNamespace(p=SimpleNamespace(arm=SimpleNamespace(name="left", safety_mode=lambda: W.CAN_MOVE[0]), log=lambda s: None),
+                        turns=SimpleNamespace(guard=SimpleNamespace(blocks=lambda n: True)), _away=False, _since=None, aside=aside)
+    for _ in range(80):
+        clock[0] += 0.1
+        W.TurnBuilder.alive(b)
+    assert len(tries) == 2 and tries[1] - tries[0] >= 1.0 and b._away
+
+
+def test_the_way_home_goes_round_the_other_arm(monkeypatch):
+    """The real poses of that day: straight home was refused and the first detour came too near."""
+    from urcell import autocal
+    from urcell.calibration import Calibration
+    from urcell.collision import PLAN_GAP, Scene
+    from urcell.config import load_config
+    from urcell.poses import REAL_FILE, PoseStore
+    cfg = load_config()
+    try:
+        scene, home, cal = Scene.load(cfg), PoseStore(REAL_FILE).get("left", "home"), Calibration.load("left")
+    except (OSError, KeyError, ValueError) as e:
+        pytest.skip(f"needs this bench's own files: {e}")
+    left = np.radians([39.8, -81.2, 115.9, -125.6, -89.5, 124.7])
+    right = np.radians([-88.4, -122.9, -82.3, -64.9, 90.8, -337.4])
+    stops = []
+    monkeypatch.setattr(autocal, "AutoViews", lambda *a, **k: SimpleNamespace(move=stops.append))
+
+    def crossing(name, path):
+        return scene.trouble({name: np.atleast_2d(path), "right": right[None]}, PLAN_GAP + 0.005)
+    arm = SimpleNamespace(name="left", joints=lambda: left, guard=SimpleNamespace(crossing=crossing))
+    b = SimpleNamespace(p=SimpleNamespace(arm=arm, cal=cal, log=print), tower=lambda path: None)
+    W.travel(cfg, b, home, 0.8)
+    assert np.allclose(stops[-1], home)
+    for x, y in zip([left, *stops], stops):
+        assert scene.trouble({"left": np.linspace(x, y, 60), "right": right[None]}, PLAN_GAP) is None
+
+
+def test_going_on_with_a_lost_brick_outlasts_the_others_patience(tmp_path, monkeypatch):
+    """2026-12-28: the left arm was looking for brick 26 on the table; after 90 s the right one ended the build."""
+    monkeypatch.setattr(W, "PATIENCE", 0.3)
+    shared = world()
+    b = crew(shared, tmp_path)[1]["left"]
+    turns, design, slow = b.turns, b.turns.design, []
+
+    def search(self, brick, hand, loose=None):
+        slow.append(turns.mending)
+        time.sleep(0.8)
+        return "on"
+    monkeypatch.setattr(U.Builder, "go_on", search)
+    monkeypatch.setattr(turns, "_others_off", lambda n: turns.plate in (None, n))
+    b.p.gripper.state = lambda: SimpleNamespace(holding=False, position=0)
+    t = threading.Thread(target=lambda: b.go_on(design[0], ("astray", None)))
+    t.start()
+    time.sleep(0.1)
+    turns.enter("right", 1)                                          # must not raise
+    t.join()
+    assert slow == [True] and not turns.mending
+
+
+def test_what_was_found_out_is_still_known_after_a_restart(tmp_path):
+    shared = world()
+    _, builders, notes = crew(shared, tmp_path)
+    notes.known["14,15,5"], notes.strays[:] = "searched", [[17.5, 21.0]]
+    notes.save()
+    again = W.TwoNotes({n: a.cal for n, a in shared["arms"].items()}, W.load_shared(DESIGN)[0], tmp_path / "two.json")
+    assert again.load() and again.known == {"14,15,5": "searched"} and again.strays == [[17.5, 21.0]]

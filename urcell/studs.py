@@ -22,17 +22,42 @@ STUD = 0.0017                # m, a stud's height
 STUD_RADIUS = 0.0024
 SCALE = 0.00025              # m per pixel of the flattened picture
 BLUE = ((92, 70, 40), (125, 255, 255))
-# OpenCV hue (0-180), saturation, brightness; red wraps round. The table's wood is hue 5-20 with saturation up to about 110.
+# OpenCV hue (0-180), saturation, brightness; red wraps round. For the wrist cameras, measured through both 2026-12-25 (middle, and the
+# range most of it lies in): wood hue 10-24, saturation up to 119; brown 10-17, 154-169, brightness 102-145; yellow through the right
+# one 14-18, 229, brightness 158-204, so only brightness tells it from brown; red under the lamp down to saturation 134.
 COLOURS = {
     "blue": (BLUE,),
-    "red": (((0, 165, 60), (6, 255, 255)), ((172, 130, 60), (180, 255, 255))),
+    "red": (((0, 125, 55), (8, 255, 255)), ((170, 125, 55), (180, 255, 255))),
     "orange": (((7, 180, 120), (17, 255, 255)),),
-    "yellow": (((18, 140, 110), (32, 255, 255)),),
-    "brown": (((2, 100, 50), (17, 180, 195)),),           # darker than the wood, which is the same hue
+    "yellow": (((13, 145, 152), (34, 255, 255)),),
+    "brown": (((8, 124, 45), (20, 255, 151)),),           # deeper and darker than the wood, which is the same hue
     "green": (((36, 80, 35), (88, 255, 255)),),
     "white": (((0, 0, 170), (180, 38, 255)),),
     "black": (((0, 0, 0), (180, 255, 50)),),
 }
+
+
+# On the table, close up, a brick is told by how it differs from the wood right beside it: the logarithm of brick over wood, as
+# (lightness, red minus green, blue minus green), from .. to. Fixed limits fail there: the wood differs from place to place, and the
+# picture's brightness too. Measured on 98 pictures of both wrist cameras, 2026-12-25 (5% .. 95% of the pixels, red minus green):
+# wood -0.04 .. 0.04, brown 0.15 .. 0.35, yellow 0.21 .. 0.33 (blue minus green -2.7 .. -1.1), red 0.93 .. 1.9, blue -3.6 .. -2.6.
+BESIDE_WOOD = {
+    "brown": ((-1.3, 0.095, -1.0), (-0.12, 0.46, 0.25)),
+    "red": ((-2.2, 0.55, -1.2), (0.3, 3.0, 1.2)),
+    "yellow": ((-1.6, 0.095, -4.0), (0.5, 0.60, -0.80)),
+    "blue": ((-2.2, -5.0, 0.2), (0.3, -0.9, 2.0)),
+}
+
+
+def on_wood_mask(flat: np.ndarray, colour: str) -> np.ndarray:
+    """Where a square of the table shows that colour. Most of the square has to be bare wood."""
+    if colour not in BESIDE_WOOD:
+        return colour_mask(cv2.cvtColor(flat, cv2.COLOR_BGR2HSV), colour)
+    lg = np.log(cv2.GaussianBlur(flat, (0, 0), 1.5).astype(np.float32) + 4)
+    f = np.dstack([lg.sum(2) / 3, lg[..., 2] - lg[..., 1], lg[..., 0] - lg[..., 1]])
+    f -= np.median(f.reshape(-1, 3), axis=0).astype(np.float32)
+    lo, hi = BESIDE_WOOD[colour]
+    return cv2.inRange(f, lo, hi)
 
 
 def colour_mask(hsv: np.ndarray, colour: str) -> np.ndarray:
@@ -187,17 +212,22 @@ def find_brick_2x4(image: np.ndarray, optics: Optics, T_table_cam: np.ndarray, r
     length, width = (n * PITCH - 0.0002 for n in studs)
     flat, u, v = flatten(image, optics, T_table_cam, rough, z + BRICK, half)
     hsv = cv2.cvtColor(flat, cv2.COLOR_BGR2HSV)
-    mask = cv2.morphologyEx(colour_mask(hsv, colour), cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+    seen = on_wood_mask(flat, colour) if z < BRICK / 4 else colour_mask(hsv, colour)            # higher up it stands on the plate
+    mask = cv2.morphologyEx(seen, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
     mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((41, 41), np.uint8))                 # over reflections
     blobs = [c for c in cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)[0]
              if cv2.contourArea(c) * SCALE ** 2 > 0.5 * length * width]
     mid = len(flat) // 2
     if not blobs:
         raise VisionError(f"no {colour} brick there")
-    (x, y), (a, b), ang = min((cv2.minAreaRect(c) for c in blobs), key=lambda r: math.hypot(r[0][0] - mid, r[0][1] - mid))
+    # seen from beside, the brick's own side shows too: it sticks out towards the camera's foot by this much
+    foot = T_table_cam[:2, 3] - np.asarray(rough, float)
+    side_seen = foot * BRICK / (T_table_cam[2, 3] - z) / SCALE
+    (x, y), (a, b), ang = min((cv2.minAreaRect(c) for c in blobs), key=lambda r: math.hypot(*(np.array(r[0]) - side_seen / 2 - mid)))
+    x, y, extra = x - side_seen[0] / 2, y - side_seen[1] / 2, float(np.linalg.norm(side_seen)) * SCALE
     if a < b:
         a, b, ang = b, a, ang + 90
-    if not (0.75 * length < a * SCALE < 1.35 * length and 0.75 * width < b * SCALE < 1.6 * width):
+    if not (0.75 * length < a * SCALE < 1.35 * length + extra and 0.75 * width < b * SCALE < 1.6 * width + extra):
         raise VisionError(f"that isn't a {studs[1]}x{studs[0]} brick: {a * SCALE * 1000:.0f} x {b * SCALE * 1000:.0f} mm")
     lab = cv2.cvtColor(cv2.GaussianBlur(flat, (0, 0), 1.5), cv2.COLOR_BGR2LAB).astype(np.float32)
     gx = [cv2.Sobel(lab[..., i], cv2.CV_32F, 1, 0) for i in range(3)]
@@ -233,37 +263,198 @@ def find_brick_2x4(image: np.ndarray, optics: Optics, T_table_cam: np.ndarray, r
     return Loose(np.asarray(rough, float) + (np.array([x, y]) - mid) * SCALE, yaw, s / strongest, colour, studs)
 
 
+# ------------------------------------------------------------------------------------------- all bricks, from above
+
+STEP = 0.001                 # m per pixel of the table seen from above
+# A brick's colour is judged against the wood right around it, so lamps and exposure mostly cancel out: the logarithm of
+# brick over wood, as (lightness, red minus green, blue minus green), and how far from it a pixel may be.
+AGAINST_WOOD = {             # middle, and how far off either way. Measured 2026-12-25; red and blue go far
+    # out because their dark channels are near black, where a little light changes a lot. Orange and green are only guesses
+    "brown": ((-0.52, 0.29, -0.06), (0.26, 0.15, 0.22)),
+    "red": ((-1.15, 1.85, 0.60), (0.85, 1.15, 1.20)),
+    "blue": ((-0.95, -1.40, 1.00), (0.55, 1.00, 0.70)),
+    "yellow": ((-0.20, 0.07, -1.20), (0.35, 0.24, 0.90)),
+    "orange": ((-0.60, 0.60, -0.95), (0.55, 0.30, 0.65)),
+    "green": ((-0.85, -1.10, -0.50), (0.60, 0.75, 0.42)),
+}
+
+
+def from_above(image: np.ndarray, optics: Optics, T_table_cam: np.ndarray, z: float = BRICK):
+    """(picture, origin, sees): the whole table plane at height z seen square on, STEP per pixel. Pixel (0, 0) is at origin.
+    sees(mask) does the same to a mask of the camera's picture."""
+    h, w = image.shape[:2]
+    edge = np.array([(u, v) for u in np.linspace(0, w - 1, 9) for v in np.linspace(0, h - 1, 9)])
+    d = optics.rays(edge) @ T_table_cam[:3, :3].T
+    d = d[d[:, 2] < -0.2]
+    if not len(d):
+        raise VisionError("this camera doesn't look down on the table")
+    foot = T_table_cam[:2, 3]
+    p = foot + d[:, :2] * ((z - T_table_cam[2, 3]) / d[:, 2])[:, None]
+    lo, hi = np.maximum(p.min(0), foot - 1.6), np.minimum(p.max(0), foot + 1.6)
+    n, st = np.ceil((hi - lo) / STEP).astype(int), 16
+    X, Y = np.meshgrid(lo[0] + np.arange(0, n[0] + st, st) * STEP, lo[1] + np.arange(0, n[1] + st, st) * STEP)
+    q = (np.column_stack([X.ravel(), Y.ravel(), np.full(X.size, z)]) - T_table_cam[:3, 3]) @ T_table_cam[:3, :3]
+    want, f = q[:, :2] / np.maximum(q[:, 2:], 1e-3), np.array([optics.fx, optics.fy])
+    uv = want * f + [optics.cx, optics.cy]
+    for _ in range(25):                                   # undo the lens
+        r = optics.rays(uv)
+        uv = uv + (want - r[:, :2] / r[:, 2:]) * f
+    a, b = np.meshgrid(np.arange(n[0], dtype=np.float32) / st, np.arange(n[1], dtype=np.float32) / st)
+    m = cv2.remap(uv.reshape(*X.shape, 2).astype(np.float32), a, b, cv2.INTER_LINEAR)
+    outside = (m[..., 0] < 0) | (m[..., 0] > w - 1) | (m[..., 1] < 0) | (m[..., 1] > h - 1)
+
+    def sees(mask):
+        out = cv2.remap(mask.astype(np.uint8), m[..., 0], m[..., 1], cv2.INTER_NEAREST) > 0
+        return out & ~outside
+    return cv2.remap(image, m[..., 0], m[..., 1], cv2.INTER_LINEAR), lo, sees
+
+
+def _against_wood(flat: np.ndarray, use: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """(every pixel against the wood around it, as in AGAINST_WOOD; where there is wood around it at all)."""
+    lg = np.log(cv2.GaussianBlur(flat, (0, 0), 0.8).astype(np.float32) + 4)
+    warm = lg[..., 2] - lg[..., 0]                        # wood is redder than grey, though less than a red brick; blue isn't
+    bright = float(np.percentile(lg[use].mean(1), 60)) if use.any() else 0.0
+    wood = use & (warm > -0.06) & (warm < 0.75) & (flat.min(2) < 235) & (lg.sum(2) / 3 > bright - 0.9)
+    small = lambda a: cv2.resize(a, None, fx=0.25, fy=0.25, interpolation=cv2.INTER_AREA)
+    blur = lambda a: cv2.GaussianBlur(a, (0, 0), 0.030 / STEP / 4)
+    size, bg = (flat.shape[1], flat.shape[0]), None
+    for _ in range(3):
+        w = wood.astype(np.float32)
+        share = blur(small(w))
+        bg = cv2.resize(blur(small(lg * w[..., None])) / (share[..., None] + 1e-4), size, interpolation=cv2.INTER_LINEAR)
+        wood = wood & (np.abs((lg - bg).sum(2) / 3) < 0.25)     # without the bricks themselves
+    near = cv2.resize(share, size, interpolation=cv2.INTER_LINEAR) > 0.2
+    d = lg - bg
+    return np.dstack([d.sum(2) / 3, d[..., 2] - d[..., 1], d[..., 0] - d[..., 1]]), near
+
+
+def _is_colour(rel: np.ndarray, flat: np.ndarray, colour: str) -> np.ndarray:
+    if colour in AGAINST_WOOD:
+        mid, tol = (np.array(x, np.float32) for x in AGAINST_WOOD[colour])
+        return cv2.inRange(rel, (mid - tol).astype(np.float64), (mid + tol).astype(np.float64)) > 0
+    return colour_mask(cv2.cvtColor(flat, cv2.COLOR_BGR2HSV), colour) > 0
+
+
+def _outline(studs, deg: float, sides: bool = False):
+    """Weights that score a brick lying at that angle: 1 on it, against a thin band just outside. sides: the four bands apart."""
+    a, b = studs[0] * PITCH / STEP, studs[1] * PITCH / STEP
+    r = int(math.hypot(a, b) / 2) + 6
+    y, x = np.mgrid[-r:r + 1, -r:r + 1].astype(np.float32)
+    c, s = math.cos(math.radians(deg)), math.sin(math.radians(deg))
+    u, v = c * x + s * y, -s * x + c * y
+    on = ((np.abs(u) < a / 2 - 0.5) & (np.abs(v) < b / 2 - 0.5)).astype(np.float32)
+    ends = [((k * u > a / 2 + 1.5) & (k * u < a / 2 + 4.5) & (np.abs(v) < b / 2)).astype(np.float32) for k in (1, -1)]
+    long = [((k * v > b / 2 + 1.5) & (k * v < b / 2 + 4.5) & (np.abs(u) < a / 2)).astype(np.float32) for k in (1, -1)]
+    if sides:
+        return on / on.sum(), [e / e.sum() for e in ends + long]
+    band = sum(ends + long)
+    return on / on.sum() - band / band.sum()
+
+
+def _fit(m: np.ndarray, outlines, at=None) -> tuple[float, int, int, float]:
+    """The best place for one of these outlines, (degrees, weights), in a map: (score, x, y, degrees). at: only within 4 px of there."""
+    best = (-9.0, 0, 0, 0.0)
+    for deg, w in outlines:
+        k = cv2.filter2D(m, cv2.CV_32F, w, borderType=cv2.BORDER_CONSTANT)
+        x0, y0 = 0, 0
+        if at is not None:
+            x0, y0 = max(at[0] - 4, 0), max(at[1] - 4, 0)
+            k = k[y0:at[1] + 5, x0:at[0] + 5]
+        y, x = np.unravel_index(int(np.argmax(k)), k.shape)
+        if k[y, x] > best[0]:
+            best = (float(k[y, x]), int(x) + x0, int(y) + y0, float(deg))
+    return best
+
+
+WHOLE = {(4, 2): 0.78, (2, 2): 0.70}       # least score of a brick in full view (seen: 0.84 and 0.83 up); half of one under an arm gets up to 0.75
+
+
+def _like(rel: np.ndarray, seed: np.ndarray) -> np.ndarray:
+    """0 to 1: how much each pixel is of the colour found at the seeds rather than wood. The camera smears colour over a few
+    pixels, so a fixed limit eats a brick's edge; halfway between brick and wood is where the edge really is."""
+    core = cv2.erode(seed.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+    core = core if core.sum() > 20 else seed
+    green = rel[..., 0] - (rel[..., 1] + rel[..., 2]) / 3
+    lg = np.dstack([green + rel[..., 1], green, green + rel[..., 2]])
+    if np.median(lg[core], 0).min() < -1.2:               # red and blue are nearly black in some channel: halfway in light is far
+        lg = np.exp(np.minimum(lg, 1.0)) - 1              # from halfway in its logarithm, which would make the brick too small
+    v = np.dstack([lg.sum(2) / 3, 2 * (lg[..., 0] - lg[..., 1]), 2 * (lg[..., 2] - lg[..., 1])])       # a shadow is no other colour: count colour double
+    c = np.median(v[core], 0)
+    t = (v @ c) / float(c @ c)
+    off = np.linalg.norm(v - t[..., None] * c, axis=2) / float(np.linalg.norm(c))
+    return (np.clip((t - 0.5) / 0.3 + 0.5, 0, 1) * (t < 2.0) * (off < 0.8)).astype(np.float32)
+
+
+def _bricks_in(seeds: np.ndarray, rel: np.ndarray | None) -> list[tuple]:
+    """((x, y) px, degrees, studs, score) of every separate 2x4 or 2x2 of one colour. seeds: pixels surely of that colour."""
+    full, out, g = 4 * 2 * (PITCH / STEP) ** 2, [], 24
+    k, labels, st, _ = cv2.connectedComponentsWithStats(seeds.astype(np.uint8))
+    angles = {(4, 2): [(d, _outline((4, 2), d)) for d in range(0, 180, 6)], (2, 2): [(d, _outline((2, 2), d)) for d in range(0, 90, 6)]}
+    for i in range(1, k):
+        x, y, w, h, area = st[i]
+        if area < 0.08 * full or max(w, h) > 100:
+            continue
+        x0, y0, x1, y1 = max(x - g, 0), max(y - g, 0), min(x + w + g, seeds.shape[1]), min(y + h + g, seeds.shape[0])
+        at = (slice(y0, y1), slice(x0, x1))
+        mine = labels[at] == i
+        m = mine.astype(np.float32) if rel is None else _like(rel[at], mine)
+        while m.sum() > 0.2 * full:
+            tries = []
+            for studs in angles:
+                s = _fit(m, angles[studs])
+                s = _fit(m, [(d, _outline(studs, d)) for d in np.arange(s[3] - 4, s[3] + 4.1, 2.0)], s[1:3])
+                tries.append((*s, studs))
+            score, cx, cy, deg, studs = max(tries)
+            on, sides = _outline(studs, deg, True)
+            share = lambda k: float(cv2.filter2D(m, cv2.CV_32F, k, borderType=cv2.BORDER_CONSTANT)[cy, cx])
+            if score < WHOLE[studs] or max(map(share, sides)) > 0.6:      # not filled, or it goes on: no brick, or two that touch
+                break
+            c, s = math.cos(math.radians(deg)), math.sin(math.radians(deg))
+            yy, xx = np.mgrid[:m.shape[0], :m.shape[1]].astype(np.float32)
+            u, v = c * (xx - cx) + s * (yy - cy), -s * (xx - cx) + c * (yy - cy)
+            under = (np.abs(u) < studs[0] * 4 + 4) & (np.abs(v) < studs[1] * 4 + 4)
+            dark = rel is not None and max(float(cv2.filter2D((rel[at][..., 0] < -0.7).astype(np.float32), cv2.CV_32F, k,
+                                                              borderType=cv2.BORDER_CONSTANT)[cy, cx]) for k in sides) > 0.6
+            if (mine & under).any() and not dark:         # not a neighbour that has its own turn, nor one that goes on under something
+                out.append(((cx + x0, cy + y0), deg, studs, score))
+            m[under] = 0
+    return out
+
+
 def loose_bricks(image: np.ndarray, optics: Optics, T_table_cam: np.ndarray, studs=(4, 2), colour: str = "blue") -> list[np.ndarray]:
     """Rough (x, y) of every brick of that size lying apart from others, from a camera far above the table."""
-    return [s.xy for s in _from_above(image, optics, T_table_cam, studs, colour)]
+    return [s.xy for s in coloured_bricks(image, optics, T_table_cam, (colour,), (tuple(studs),))]
 
 
-def _from_above(image, optics, T_table_cam, studs, colour) -> list[Seen]:
-    hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
-    mask = cv2.morphologyEx(colour_mask(hsv, colour), cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
-    length, width = (n * PITCH for n in studs)
-    out = []
-    for c in cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)[0]:
-        if len(c) < 12:
-            continue
-        d = optics.rays(c.reshape(-1, 2).astype(float)) @ T_table_cam[:3, :3].T
-        if np.any(d[:, 2] > -0.2):
-            continue
-        p = T_table_cam[:3, 3] + d * ((BRICK - T_table_cam[2, 3]) / d[:, 2])[:, None]
-        (x, y), (a, b), turn = cv2.minAreaRect((p[:, :2] * 1000).astype(np.float32))
-        turn, a, b = turn + (90 if a < b else 0), max(a, b) / 1000, min(a, b) / 1000
-        if abs(a - length) < 0.008 and abs(b - width) < 0.008:
-            out.append(Seen(np.array([x, y]) / 1000, colour, math.radians((turn + 90) % 180 - 90), studs))
-    return out
-
-
-def coloured_bricks(image: np.ndarray, optics: Optics, T_table_cam: np.ndarray, wanted=(None,), sizes=((4, 2),)) -> list[Seen]:
+def coloured_bricks(image: np.ndarray, optics: Optics, T_table_cam: np.ndarray, wanted=(None,), sizes=((4, 2),), look=None) -> list[Seen]:
     """Every loose brick of those sizes. wanted: the colours a design asks for, None for any brick. White and
     black are only looked for if asked for: a lamp's reflection on the wood looks like a white brick (seen 2026-12-24).
-    In the order of COLOURS: a place already taken isn't counted again."""
-    out: list[Seen] = []
+    look: a mask of the camera's picture, only there (urcell.stock makes one of the table without plate and arms).
+    Bricks of one colour that touch each other are left out, and so is what isn't on wood. In the order of COLOURS."""
+    flat, lo, sees = from_above(image, optics, T_table_cam)
+    use = sees(np.ones(image.shape[:2], np.uint8) if look is None else look)
+    rel, near = _against_wood(flat, use)
+    edge = cv2.erode(use.astype(np.uint8), np.ones((5, 5), np.uint8), borderValue=0) > 0
+    out: list[tuple[float, np.ndarray, Seen]] = []
     for colour in [c for c in COLOURS if c in wanted or None in wanted and c not in ("white", "black")]:
-        for s in (s for size in sorted(sizes, reverse=True) for s in _from_above(image, optics, T_table_cam, size, colour)):
-            if all(np.linalg.norm(s.xy - o.xy) > 0.015 for o in out):
-                out.append(s)
-    return out
+        for (x, y), deg, studs, score in _bricks_in(_is_colour(rel, flat, colour) & near & use, rel if colour in AGAINST_WOOD else None):
+            c, s = math.cos(math.radians(deg)), math.sin(math.radians(deg))
+            a, b = studs[0] * PITCH / STEP / 2, studs[1] * PITCH / STEP / 2
+            corners = np.rint([(x + i * a * c - j * b * s, y + i * a * s + j * b * c) for i in (-1, 1) for j in (-1, 1)]).astype(int)
+            if any(not (0 <= u < use.shape[1] and 0 <= v < use.shape[0] and edge[v, u]) for u, v in corners):
+                continue                                  # partly hidden
+            half = 180 if studs[0] != studs[1] else 90
+            yaw = math.radians((deg + half / 2) % half - half / 2)
+            if colour in AGAINST_WOOD:                    # its middle as a whole must have the colour, not just some pixels
+                r = 3 if studs == (2, 2) else 4
+                if not _is_colour(np.median(rel[y - r:y + r + 1, x - r:x + r + 1].reshape(-1, 3), 0).reshape(1, 1, 3), flat, colour)[0, 0]:
+                    continue
+            out.append((score, corners, Seen(lo + np.array([x, y]) * STEP, colour, yaw, studs)))
+    taken, keep = np.zeros(use.shape, np.uint8), set()
+    for n in sorted(range(len(out)), key=lambda n: -out[n][0]):      # the clearest first: a red brick's edge looks a bit brown
+        me = np.zeros_like(taken)
+        cv2.fillConvexPoly(me, out[n][1][[0, 1, 3, 2]].astype(np.int32), 1)
+        if (me & taken).sum() < 0.2 * me.sum():
+            keep.add(n)
+            taken |= me
+    return [s for n, (_, _, s) in enumerate(out) if n in keep and s.studs in {tuple(k) for k in sizes}]

@@ -9,6 +9,14 @@ Every brick:
   let go, close the fingers and press the top once in the middle, and once beside the brick it adjoins, if any
   as the fingers come off, the top must be one brick above the studs. A brick that isn't on stands up to 1.7 mm higher
 
+What goes wrong is put right if `mends` allows it, at most that many times per brick (urcell.build_two does; `ur build` stops):
+  still in the hand        put it down on the table, look, grip it afresh, try again; the next time with a spare brick
+  let go, but not right    look where it is. In its place and nearly down: press again, at both ends. Else take it off and
+                           place it again. If the camera can't tell, nothing is touched and the build stops
+  lost                     look over the plate, then the table from above; take it from there. Not found: feel that nothing lies
+                           on the model, then a spare
+Every brick is looked at once more after it was pressed.
+
 Every move into contact is slow and watched: it ends at the force it was asked for, and above HARD_LIMIT it backs off.
 """
 
@@ -37,6 +45,7 @@ PLATE_FILE = REPO_ROOT / "calibration" / "plate.json"
 PLATE_STUDS = 32
 NOTES_FILE = REPO_ROOT / "calibration" / "build.json"
 NOTES_LAST = 2 * 3600        # s: after that things on the table have probably moved
+LOOKED = REPO_ROOT / "logs" / "looks"      # close-ups that showed no brick
 
 # forces, N, on top of whatever the sensor reads in free air
 TOUCH = 5.0                  # "something is there"
@@ -46,30 +55,77 @@ PRESS_SPEED = 0.004          # m/s
 PRESS = 40.0                 # closed fingertips on top of the brick
 HARD_LIMIT = 60.0            # never more than this: stop and back off
 SIDE_LIMIT = 25.0            # sideways, while pressing
+GAP = 0.0016                 # m away from the brick it goes beside, on the way down: there are 0.2 mm between them, and the aim is up to 1.1 mm
+                             # off, so straight down it met the other one's edge (brick 7 of the house, 2026-12-25). Then it slides over.
 KEYED = 12.0                 # sideways while sliding: twice what rubbing gives, so the studs already hold the brick
 
 FEEL_SPEED = 0.006           # m/s, whenever contact is expected
 SLOW = 0.05                  # m/s the last centimetre or two before that
 CARRY = 0.20                 # m/s in the open
 IN = 0.0006                  # m onto the studs, measured from where they were felt, before the hand lets go
+CLEAR = 0.0005                 # m over the studs while a brick is moved across to the one beside it
 SUNK = 0.0008                # m past first contact that means "on the studs"
-RING, REACH = 0.0004, 0.0016 # m, the spiral: between its rings, and farthest. Far below 4 mm, so never onto the next stud
+RING, REACH = 0.0004, 0.0028 # m, the spiral: between its rings, and farthest. Well below 4 mm, so never onto the next stud. With 1.6 bricks 7,
+                             # 16 and 19 of the house weren't found and went back to the table (2026-12-25), which takes longer than looking on
 SLIDE = 0.002                # m/s along the spiral
 TICK = 0.008                 # s, steering while sliding
 GIVE = 0.0002                # m/s sideways per newton, once the studs have hold of the brick
 YIELD = 0.0001               # m/s of up or down per newton of too much or too little push
-LEVEL = 0.0006               # m, how far a pressed brick's top may be from where it should be
+LEVEL = 0.0006               # m, how far too high a pressed brick's top may be
+DEEP = 0.003                 # and how far too low: no brick can go on too far, so that is only the stack giving way or the felt height being off.
+                             # Any lower, something is missing. (Brick 18 of the house was taken off for 0.8 mm too low, 2026-12-25.)
+PULL = 6.0                   # N: a brick that resists being lifted is on, and stays on, whatever the camera says (the user's rule). Pulling
+# harder took whole columns out of the model: four blue ones on 2026-12-25, three brown ones on 2026-12-28, there at 25 N because the camera was "sure"
+ON_ITS_SIDE = 0.0119       # m between the fingers with a brick that lies on its side: 9.6 and a stud; 12.1 measured on 2026-12-28
+STRAY_CLEAR = 0.070        # m from the middle of a low brick's place to one left lying on the plate: open fingers, and half of it
+ASK = "PLEASE HELP"          # in the reason for giving up: a person has to do something, so nothing starts again by itself
 GRIP_FORCE = 80              # %, about 40 N, twice the push: pressing must not slide the brick up the fingers
 LOOSE = Spec(length=0.0318, width=0.0158, body_height=BRICK, height=BRICK + STUD)
 SIZES = ((4, 2), (2, 2))           # studs along and across
 JAWS = (0.031, 0.012)            # m, half of what the open jaws take up across and along a brick: 13 mm open, 16 mm of finger, 2 spare
-ASIDE = (0.03, -0.03)         # m, along the brick
+BETWEEN = 0.011              # m, half of the gap between the open jaws, 2 spare: what is in there isn't touched
+ASIDE = (0.065, -0.065)       # m to the side of the brick, for looking at it. Right above it the camera sees the ceiling lamps mirrored in its
+                              # top: 18 of 36 found there, 41 of 43 from 55 mm or more beside it (real pictures, 2026-12-25)
 LOOKS = (0.22, 0.28)         # m, camera to table; 0.21 is right at the table clearance, and a real arm is a few mm off the model
+NEAR, STRAIGHT = 0.0025, math.radians(4)      # a brick this close to its place may be pressed again there; any farther it is taken off
+CAUGHT = 0.0013              # m too high at most, for pressing again to be any use: at 1.7 it only lies on the studs
+OTHER_STUD, OTHER_WAY = 0.004, math.radians(10)     # a brick that is all the way down is on the right studs, or 8 mm off
+PLATE_SEEN = 0.85            # share of the free plate that has to be in view to say that nothing fell on it
+OVER_TOWER, BESIDE = 0.012, 0.045     # m, open fingers with a brick stay this far over what is built, wherever they are this near to it
 TURNS = (0, 60, -60, 30, -30, 90, -90)      # deg, camera against the brick; the same for brick and studs
+
+
+def place_of(brick) -> str:
+    """Its place in the model, as the notes write it."""
+    return f"{brick.col},{brick.row},{brick.layer}"
 
 
 class BuildError(PickError):
     pass
+
+
+class InHand(BuildError):
+    """It didn't go on, and the arm still has it in its jaws: worth another try."""
+
+
+class Astray(BuildError):
+    """The hand let go of it, or lost it, and it isn't on as it should be. high: m, its top against where it should be, if felt."""
+
+    def __init__(self, text: str, high: float | None = None):
+        super().__init__(text)
+        self.high = high
+
+
+class Firm(BuildError):
+    """The brick to be taken off is really on."""
+
+
+class GaveUp(BuildError):
+    """Tried often enough. The arm is out of the way and nothing is in a hurry."""
+
+
+class Missing(VisionError):
+    """The camera sees the place, and no brick there."""
 
 
 # ----------------------------------------------------------------------------------------- the design
@@ -110,14 +166,17 @@ class Brick:
 
     def finger_turns(self, built: list["Brick"]) -> list[float]:
         """Which way its gripped length may lie against the columns: the fingers stand along that length's two sides, about
-        two studs thick, and nothing may be there yet. A square brick has two ways."""
+        two studs thick, and nothing may be there yet; opened to let go they reach nearly three studs. A square brick has two ways."""
         out = []
         for t in (0.0, math.pi / 2):
             b, others = (self.over(), [o.over() for o in built]) if t else (self, built)
             if b.cols < b.rows:
                 continue
             side = {(c, r) for c in range(b.col, b.col + b.cols) for r in (b.row - 2, b.row - 1, b.row + b.rows, b.row + b.rows + 1)}
-            if not any(o.layer >= b.layer and o.studs() & side for o in others):
+            mid, half, reach = b.middle, JAWS[1] / PITCH, JAWS[0] / PITCH
+            opened = [o for o in others if o.layer >= b.layer and o.row != b.row and abs(o.middle[0] - mid[0]) < o.cols / 2 + half - 1e-6
+                      and b.rows / 2 - 1e-6 < abs(o.middle[1] - mid[1]) + o.rows / 2 and abs(o.middle[1] - mid[1]) - o.rows / 2 < reach - 1e-6]
+            if not opened and not any(o.layer >= b.layer and o.studs() & side for o in others):
                 out.append(t)
         return out
 
@@ -281,10 +340,28 @@ class Builder:
         self.grid: Grid | None = None                     # seen and felt once per run; the plate is taped down
         self.turn = TURNS[0]
         self.note: Callable[[str | None, np.ndarray | None], None] = lambda state, T: None     # told what the hand holds
+        self.mends = 0                                    # how often one brick may be put right; 0: stop at once
+        self.tries: dict[Brick, int] = {}
+        self.known: dict[str, str] = {}                   # see TwoNotes: what was found out once isn't measured again
+        self.strays: list[list[float]] = []
+        self.source: Loose | None = None                  # where the brick in work lay on the table, and its colour
+        self.spares: list[Seen] = []                      # loose bricks no part of the plan, only seen from above
+        self.restock: Callable[[Loose], None] = lambda loose: None     # told that the brick in work is now this loose one
+        self._pressed = False
+        self.beside = np.zeros(2)                         # how far off its middle the brick is held, at its place
+        self.errors, self.levelled = [], False            # see level()
+        self.seen_on = None                               # the last picture of a brick on the plate, and where it was taken from
+        self.sure = True                                  # did the last look at the plate see all of the brick's outline?
         self.laps: dict[str, float] = {}
         self._lap = time.perf_counter()
         p.spec = LOOSE
+        if p.ws is not None:
+            own = p.ws.own
+            p.ws.own = lambda path: (own(path) if own else None) or (self.tower(path) if np.ndim(path) == 2 else None)
+        self.keep_all = False
+        self.away, self.gap = np.zeros(2), 0.0            # which way to stay off the brick beside this one's place, and how far
         self.see_studs, self.see_brick, self.nudging = self._see_studs, self._see_brick, self._nudging
+        self.see_on, self.see_strays = self._see_on, self._see_strays
 
     def lap(self, name: str | None) -> None:
         """The time since the last call went into `name`."""
@@ -313,9 +390,78 @@ class Builder:
                 found.append(find_brick_2x4(image, self.p.cal.optics, T, rough, studs=self.spot(rough).studs, colour=colour))
             except VisionError as e:
                 why = e if why is None or "no " + colour not in str(e) else why
+        self._keep(image, T, rough, known, None if found else why)
         if not found:
             raise why
         return min(found, key=lambda b: np.linalg.norm(b.center - rough))
+
+    def _keep(self, image, T, rough, colour, why) -> None:
+        """Save a close-up that showed no brick, or every one if self.keep_all, with where it should be: to see why afterwards."""
+        if why is None and not self.keep_all:
+            return
+        import cv2
+        try:
+            LOOKED.mkdir(parents=True, exist_ok=True)
+            name = f"{time.strftime('%H%M%S')}-{self.p.arm.name}-{colour}-{'ok' if why is None else 'MISSED'}-{int(time.monotonic() * 1000) % 1000:03d}"
+            cv2.imwrite(str(LOOKED / f"{name}.png"), image)
+            (LOOKED / f"{name}.json").write_text(json.dumps(dict(T=T.tolist(), rough=list(map(float, rough)), colour=colour, why=str(why or ""),
+                                                 studs=list(self.spot(rough).studs), yaw=float(self.spot(rough).yaw))), encoding="utf-8")
+        except (OSError, cv2.error) as e:
+            self.p.log(f"  couldn't save the picture: {e}")
+
+    def _see_on(self, brick: Brick, want: np.ndarray, top: float) -> Loose:
+        """The brick that should be at `want`, its underside at height top. Another colour only counts exactly there: beside it,
+        that is just another brick. Raises Missing if there is none, VisionError if the picture doesn't settle it."""
+        from .studs import COLOURS, find_brick_2x4
+        image, T = self.seen_on = self._picture()
+        known = brick.colour or (self.source.colour if self.source else None)
+        why, self.sure = None, True
+        for colour in [known] if known else [c for c in COLOURS if c != "white"]:                # the plate is white
+            try:
+                at = find_brick_2x4(image, self.p.cal.optics, T, want, z=top, studs=brick.size, colour=colour)
+                return at if self.off(brick, at, NEAR, STRAIGHT) is None else self.second_opinion(brick, at, image, T, want, top, colour)
+            except VisionError as e:
+                if why is None or not str(e).startswith("no "):
+                    why = e
+        if not str(why).startswith("no "):
+            if not known:
+                raise why
+            from .onplate import find_among
+            self.sure = False                             # others of its colour touch it: judged by what of it shows beside them
+            yaw = (self.grid or self.plate).yaw + brick.turn
+            return find_among(image, self.p.cal.optics, T, want, top, brick.size, known, self.boxes(brick), yaw)
+        for colour in [c for c in COLOURS if known and c not in (known, "white")]:
+            try:
+                at = find_brick_2x4(image, self.p.cal.optics, T, want, z=top, studs=brick.size, colour=colour)
+            except VisionError:
+                continue
+            if self.off(brick, at) is None:
+                return at
+        raise Missing(f"there is {why}")
+
+    def second_opinion(self, brick: Brick, at: Loose, image, T, want, top, colour: str) -> Loose:
+        """Colour alone ran the brick together with the one beside it: in some light a yellow one counts as brown, and brown brick 13 of the
+        house, in its place, was seen 10 mm off and pulled out with the two under it (2026-12-28). onplate knows what stands where.
+        Only what both see counts as sure."""
+        from .onplate import find_among
+        try:
+            other = find_among(image, self.p.cal.optics, T, want, top, brick.size, colour, self.boxes(brick), (self.grid or self.plate).yaw + brick.turn)
+        except VisionError:
+            self.sure = False
+            return at
+        self.sure = bool(np.linalg.norm(other.center - at.center) < 0.003)
+        return at if self.sure else other
+
+    def boxes(self, brick: Brick) -> list:
+        """What else is built, for urcell.onplate."""
+        from .onplate import box
+        g = self.grid or self.plate
+        return [box(g.at(*o.middle), g.yaw + o.turn, o.size, self.plate_z + o.layer * BRICK) for o in self.built if o != brick]
+
+    def _see_strays(self, brick: Brick, pictures) -> tuple[list[np.ndarray], float]:
+        from .onplate import strays
+        g, m = self.grid or self.plate, (PLATE_STUDS - 1) / 2
+        return strays(pictures, self.p.cal.optics, g.at(m, m), g.yaw, PLATE_STUDS * PITCH / 2 - 0.006, self.plate_z, self.boxes(brick))
 
     def colour_at(self, xy) -> str | None:
         """The colour of the loose brick there; None if nobody looked."""
@@ -328,20 +474,21 @@ class Builder:
             return Seen(np.asarray(xy, float), None, self.plate.yaw)
         return near if near.yaw is not None else near._replace(yaw=self.plate.yaw)
 
-    def grip_yaws(self, xy, yaw: float | None = None, studs=None) -> list[float]:
+    def grip_yaws(self, xy, yaw: float | None = None, studs=None, others: list[Seen] | None = None) -> list[float]:
         """Which way the jaws can go round the loose brick there: across its length, a square one either way, and never
-        where a finger would come down on another loose brick."""
-        s = self.spot(xy)
+        where a finger would come down on another loose brick. others: what stands around it, if it isn't on the table."""
+        s = self.spot(xy) if others is None else Seen(np.asarray(xy, float))
         yaw, studs, out = s.yaw if yaw is None else yaw, studs or s.studs, []
         for y in (yaw, yaw + math.pi / 2)[:2 if studs[0] == studs[1] else 1]:
             u, free = np.array([math.cos(y), math.sin(y)]), True
-            for o in self.seen:
-                if np.linalg.norm(o.xy - s.xy) < 0.012:
+            for o in self.seen if others is None else others:
+                if others is None and np.linalg.norm(o.xy - s.xy) < 0.012:
                     continue                              # itself
                 d, a = o.xy - xy, (self.plate.yaw if o.yaw is None else o.yaw) - y
                 half = np.abs([[math.cos(a), math.sin(a)], [math.sin(a), math.cos(a)]]) @ np.array(o.studs) * PITCH / 2
                 along, across = abs(d @ u), abs(d @ [-u[1], u[0]])
-                free &= bool(along > half[0] + JAWS[1] or across > half[1] + JAWS[0])
+                between = others is not None and across + half[1] < BETWEEN              # in line with it, as in a wall
+                free &= bool(along > half[0] + JAWS[1] or across > half[1] + JAWS[0] or between)
             if free:
                 out.append(y)
         return out
@@ -360,29 +507,62 @@ class Builder:
         low = inverse_kinematics(T, q)
         return None if low is None or (ws.own and ws.own(low)) else q
 
-    def plans(self, brick: Brick, center, yaw: float | None = None, studs=None) -> list["Plan"]:
-        """Every way to take the loose brick there and set it down as the design says, the least joint travel first."""
-        out, grid, ws = [], self.grid or self.plate, self.p.ws
-        for y in self.grip_yaws(center, yaw, studs):
-            got = BrickPose(np.asarray(center, float), y, 0.032, 0.016, None)
-            for T in grasp_flange(self.p.cal, got, self.p.flange(), TIP_CLEARANCE):
+    def standing(self, brick: Brick, level: int | None = None) -> list[Seen]:
+        """The other bricks on the plate that reach as high as this one, or as one on that layer."""
+        g = self.grid or self.plate
+        return [Seen(g.at(*o.middle), None, g.yaw + o.turn, o.size) for o in self.built if o.layer >= (brick.layer if level is None else level) and o != brick]
+
+    def plans(self, brick: Brick, center, yaw: float | None = None, studs=None, under: float = 0.0,
+              level: int | None = None) -> list["Plan"]:
+        """Every way to take the loose brick there and set it down as the design says, the least joint travel first.
+        under: height of what it lies on; above 0 it is on the plate, among the bricks there, on layer `level` (else its own)."""
+        out, grid, ws, center = [], self.grid or self.plate, self.p.ws, np.asarray(center, float)
+        ways = [(y, 0.0) for y in self.grip_yaws(center, yaw, studs, self.standing(brick, level) if under else None)]
+        if under and not ways and yaw is not None and brick.size[0] > 2:       # one stud off its middle, the fingers may pass a neighbour
+            ways = [(yaw, o) for o in (0.004, -0.004)
+                    if self.grip_yaws(center + o * np.array([math.cos(yaw), math.sin(yaw)]), yaw, studs, self.standing(brick, level))]
+        for y, o in ways:
+            got = BrickPose(center, y, 0.032, 0.016, None)
+            hold = BrickPose(center + o * np.array([math.cos(y), math.sin(y)]), y, 0.032, 0.016, None)
+            for T in grasp_flange(self.p.cal, hold, self.p.flange(), under + TIP_CLEARANCE):
                 q1 = None if ws is None else self.hover(T)
                 if ws is not None and q1 is None:
                     continue
                 for t in brick.finger_turns(self.before(brick)):
                     for half in (0.0, math.pi):           # a brick looks the same turned half round
                         turn = (grid.yaw + t + half - y + math.pi) % (2 * math.pi) - math.pi
-                        P = self.aim(brick, T, got, turn)
+                        P = self.aim(brick, T, got, turn, under)
                         q2 = None if ws is None else self.hover(P)
                         if ws is None:
-                            out.append(Plan(T, P, None, None, abs(turn)))
+                            out.append(Plan(T, P, None, None, abs(turn), (o * math.cos(y + turn), o * math.sin(y + turn))))
                         elif q2 is not None:
-                            out.append(Plan(T, P, q1, q2, float(np.abs(q2 - q1).max())))
+                            out.append(Plan(T, P, q1, q2, float(np.abs(q2 - q1).max()), (o * math.cos(y + turn), o * math.sin(y + turn))))
         return sorted(out, key=lambda p: p.travel)
 
     def views(self, center, yaw: float, turn: float, distance: float) -> list[np.ndarray]:
         b = BrickPose(np.asarray(center, float), yaw + math.radians(turn), 0.032, 0.016, None)
         return look_flange(self.p.cal, b, self.p.flange(), distance)
+
+    def standing_now(self) -> list[Brick]:
+        """Everything that may be on the plate by now."""
+        return self.built
+
+    def tower(self, path: np.ndarray) -> str | None:
+        """Would the fingertips come down into what is built, somewhere on this way between two places? Not for the way
+        straight down to a brick's place: that isn't a joint move."""
+        from .kinematics import flange_pose
+        built = [b for b in self.standing_now() if b.layer]
+        if not built:
+            return None
+        g = self.grid or self.plate
+        at, tops = np.array([g.at(*b.middle) for b in built]), np.array([self.plate_z + (b.layer + 1) * BRICK for b in built])
+        base = inverse(self.p.cal.T_base_table)
+        tips = np.array([(base @ flange_pose(q) @ np.r_[self.p.cal.tip, 1])[:3] for q in path])
+        near = np.linalg.norm(tips[:, None, :2] - at[None], axis=2) < BESIDE
+        room = np.where(near, tips[:, 2, None] - tops[None], np.inf).min(1)
+        if room.min() >= OVER_TOWER or len(room) > 1 and room.min() >= room[0] - 1e-4 and room[-1] > room[0]:
+            return None                                   # clear, or on the way up out of there
+        return f"the hand {room.min() * 1000:.0f} mm over what is already built"
 
     # feeling
 
@@ -392,13 +572,16 @@ class Builder:
 
     def rest(self) -> np.ndarray:
         """What the sensor reads with nothing touching."""
-        f = []
-        for _ in range(25):
-            f.append(self._force())
-            self.p.sleep(0.008)
-        if np.ptp(np.array(f)[:, 2]) > 6:
-            raise BuildError("the force reading isn't steady; something may be pulling on the hand")
-        return np.mean(f, axis=0)
+        for left in (2, 1, 0):
+            f = []
+            for _ in range(25):
+                f.append(self._force())
+                self.p.sleep(0.008)
+            if np.ptp(np.array(f)[:, 2]) <= 6:
+                return np.mean(f, axis=0)
+            if left:                                      # a cable may still be swinging
+                self.p.sleep(0.6)
+        raise BuildError("the force reading isn't steady; something may be pulling on the hand")
 
     def height(self) -> float:
         """Fingertips over the table."""
@@ -451,10 +634,11 @@ class Builder:
             raise
         return self.height(), f
 
-    def feel(self, T_above: np.ndarray, expect: float, slack: float = 0.006) -> tuple[float, np.ndarray]:
-        """From T_above down to first contact, expected with the fingertips at height `expect`. (height, free-air force)"""
+    def feel(self, T_above: np.ndarray, expect: float, slack: float = 0.006, slow: float = 0.010) -> tuple[float, np.ndarray]:
+        """From T_above down to first contact, expected with the fingertips at height `expect`; watched and
+        slow from `slow` above it. (height, free-air force)"""
         self.go(T_above, CARRY)
-        for gap, speed in ((0.010, CARRY), (slack, SLOW)):
+        for gap, speed in ((slow, CARRY), (slack, SLOW)):
             drop = self.height() - expect - gap
             if drop > 0:
                 self.p.line(self.shifted(self.p.flange(), z=-drop), speed, guarded=speed == SLOW)
@@ -476,7 +660,8 @@ class Builder:
 
     def rise(self) -> None:
         """Straight up to where joint moves are allowed again."""
-        up = self.plate_z + HOVER - self.height()
+        tall = max([b.layer + 1 for b in self.standing_now()], default=0) * BRICK
+        up = self.plate_z + max(HOVER, tall + OVER_TOWER) - self.height()
         if up > 0:
             self.go(self.shifted(self.p.flange(), z=up), CARRY)
 
@@ -487,8 +672,7 @@ class Builder:
         aim = self.plate.at(*near)
         p.gripper.move(0, speed=100)
         for again in (False, True):
-            self.look(aim, self.plate.yaw, turn, dist, "Look at the studs")
-            grid = self.see_studs(near)
+            grid = self.studs_from_somewhere(aim, near, turn, dist)
             p.log(f"studs seen: {grid.studs}, {np.round((grid.at(*near) - aim) * 1000, 1)} mm from where the plate was")
             if again:
                 break
@@ -502,6 +686,24 @@ class Builder:
             if abs(top - under) < 0.0005:                 # else the look assumed the wrong height: once more
                 break
         self.grid = grid
+
+    def studs_from_somewhere(self, aim, near, turn: float, dist: float) -> Grid:
+        """The stud grid, seen as planned, or if the arm can't get there or the picture is no good, from another side."""
+        ways = [(turn, dist)] + [(t, d) for d in LOOKS for t in TURNS if (t, d) != (turn, dist)]
+        why, tried = None, 0
+        for t, d in ways:
+            if tried == 4:
+                break
+            if (t, d) != (turn, dist) and self.p.ws is not None and not self.reachable(self.views(aim, self.plate.yaw, t, d)):
+                continue
+            try:
+                self.look(aim, self.plate.yaw, t, d, "Look at the studs")
+                tried += 1
+                return self.see_studs(near)
+            except (LimitError, VisionError) as e:
+                why = e
+                self.p.log(f"  {e}; looking at the studs from another side")
+        raise why
 
     def look_round(self, first: Brick, roughs: list[np.ndarray], spare: list[np.ndarray] = ()) -> list[Loose]:
         """The one look at the start: the plate, then every loose brick, all with the camera turned the same way.
@@ -537,22 +739,20 @@ class Builder:
             return *self.choose_view(*roughs, aim), True
         except LimitError:
             for rough in roughs:
-                self.choose_view(rough)                   # raises if one can't be seen at all
+                self.sight(rough)                         # raises if one can't be seen at all
             return *self.choose_view(aim), False
 
     def look_at(self, rough, dist: float | None = None) -> Loose:
         if dist is None:
-            self.turn, dist = self.choose_view(rough)
+            _, self.turn, dist = self.sight(rough)
         why = None
-        for spot, turn, d in islice(self.ways_to_look(rough, dist), 5):
+        for spot, turn, d in islice(self.easy_first(self.ways_to_look(rough, dist)), 5):
             try:
                 self.look(spot, self.plate.yaw, turn, d, "Look at a loose brick")
                 loose = self.see_brick(rough)
                 break
             except (VisionError, LimitError) as e:
-                why = e
-                if str(e).startswith("no ") and isinstance(e, VisionError):
-                    raise
+                why = e                                   # a lamp can also hide its colour altogether
                 self.p.log(f"  {e}; looking again from the side")
         else:
             raise why
@@ -560,36 +760,58 @@ class Builder:
             raise BuildError("the loose brick isn't where it was seen from above")
         return loose
 
-    def ways_to_look(self, rough, dist: float):
-        """A lamp's reflection can hide an end of a brick; seen from elsewhere it is somewhere else on it. First as planned,
-        then from beside it, then with the camera turned. Only what the arm can do."""
-        yield rough, self.turn, dist
-        if self.p.ws is None:
-            for shift in ASIDE:
-                yield rough + shift * np.array([math.cos(self.plate.yaw), math.sin(self.plate.yaw)]), self.turn, dist
-            return
-        for shift in ASIDE:
-            spot = rough + shift * np.array([math.cos(self.plate.yaw), math.sin(self.plate.yaw)])
-            try:
-                yield spot, *self.choose_view(spot)
-            except LimitError:
-                pass
-        for d in LOOKS:
-            for turn in TURNS:
-                if (turn, d) != (self.turn, dist) and self.reachable(self.views(rough, self.plate.yaw, turn, d)):
-                    yield rough, turn, d
+    def off_centre(self, spot, turn: float) -> list[np.ndarray]:
+        """Where to point the camera so that `spot` is off to one side of the picture, or to the other."""
+        a = self.plate.yaw + math.radians(turn) + math.pi / 2                                    # the picture's long side
+        return [np.asarray(spot, float) + shift * np.array([math.cos(a), math.sin(a)]) for shift in ASIDE]
 
-    def aim(self, brick: Brick, T_grip: np.ndarray, got: BrickPose, turn: float) -> np.ndarray:
+    def easy_first(self, ways):
+        """The ways to look that the arm can go to straight from here, then the others: those can take 10 s of planning each."""
+        if self.p.ws is None:
+            yield from ways
+            return
+        from .autocal import inverse_kinematics
+        now, later = self.p.arm.joints(), []
+        for spot, turn, d in ways:
+            to = (inverse_kinematics(T, self.p.ws.start) for T in self.views(spot, self.plate.yaw, turn, d))
+            if any(q is not None and self.p.ws.problem(now, q) is None for q in to):
+                yield spot, turn, d
+                now = self.p.arm.joints()
+            else:
+                later.append((spot, turn, d))
+        yield from later
+
+    def sight(self, rough) -> tuple[np.ndarray, float, float]:
+        """The first way there is to look at a brick there."""
+        for way in self.ways_to_look(rough, LOOKS[0]):
+            return way
+        raise LimitError("no camera angle works there")
+
+    def ways_to_look(self, rough, dist: float):
+        """From beside it, with the camera turned as for the studs if that can be, then turned otherwise; from right above last.
+        Only what the arm can do."""
+        if self.p.ws is None:
+            for spot in (*self.off_centre(rough, self.turn), rough):
+                yield spot, self.turn, dist
+            return
+        ways = [(t, d) for d in sorted(LOOKS, key=lambda d: d != dist) for t in sorted(TURNS, key=lambda t: t != self.turn)]
+        for straight in (False, True):
+            for turn, d in ways:
+                for spot in ([rough] if straight else self.off_centre(rough, turn)):
+                    if self.reachable(self.views(spot, self.plate.yaw, turn, d)):
+                        yield spot, turn, d
+
+    def aim(self, brick: Brick, T_grip: np.ndarray, got: BrickPose, turn: float, under: float = 0.0) -> np.ndarray:
         """The flange pose that sets the brick gripped at `got` on the stud tops: the same hand-to-brick relation at the
         target as at the grip, so what the camera gets wrong cancels out, and what earlier bricks taught."""
-        T = self.carry(T_grip, got, (self.grid or self.plate).at(*brick.middle), turn, self.plate_z + brick.layer * BRICK)
+        T = self.carry(T_grip, got, (self.grid or self.plate).at(*brick.middle), turn, self.plate_z + brick.layer * BRICK - under)
         R = self.p.cal.T_base_table[:3, :3].T @ T[:3, :3]
         return self.shifted(T, *(R @ np.r_[self.learned, 0.0])[:2])
 
-    def grip(self, brick: Brick, loose: Loose) -> np.ndarray | None:
-        """Get that loose brick. The flange pose for putting it down, or None, back above it, if it isn't there."""
+    def grip(self, brick: Brick, loose: Loose, under: float = 0.0, level: int | None = None) -> np.ndarray | None:
+        """Get that loose brick, lying at height `under`. The flange pose for putting it down, or None, back above it, if it isn't there."""
         p = self.p
-        plans = self.plans(brick, loose.center, loose.yaw, loose.studs)
+        plans = self.plans(brick, loose.center, loose.yaw, loose.studs, under, level)
         if not plans:
             raise BuildError("there is no way to take that brick and set it down; nothing was touched")
         ways: list[Plan] = []                             # per way of gripping it, the best way of setting it down
@@ -599,7 +821,7 @@ class Builder:
         above = [self.shifted(w.grip, z=HOVER) for w in ways]
         T_hover = p.joint_move(above, "Over the brick")
         way = ways[next(i for i, T in enumerate(above) if T is T_hover)]
-        T_grip, T_place = way.grip, way.place
+        T_grip, T_place, self.beside = way.grip, way.place, np.array(way.beside)
         p.gripper.open(speed=100)
         self.go(self.shifted(T_grip, z=0.020), CARRY)     # fingertips still above the brick's top
         try:
@@ -611,39 +833,100 @@ class Builder:
         self.note("held", T_place)                        # before the jaws close: from here on it may be in the hand
         s = p.gripper.grasp(force=GRIP_FORCE, speed=100)
         if not self.has_brick(s):
-            p.log(f"  nothing in the jaws ({s})")
+            wide = s.position / 1000 * 0.026
+            p.log(f"  it lies on its side: {wide * 1000:.0f} mm between the fingers, not 16" if s.holding and abs(wide - ON_ITS_SIDE) < 0.0015
+                  else f"  nothing in the jaws ({s})")
             p.gripper.open(speed=100)
             self.go(T_hover, SLOW)
             return None
+        if under:
+            self.lift_off(T_grip, T_hover)
         self.go(T_hover, CARRY)
         if not self.has_brick(p.gripper.state()):
-            raise BuildError("lost the brick while lifting")
+            if not self.mends:
+                raise BuildError("lost the brick while lifting")
+            p.log("  lost the brick while lifting")
+            p.gripper.open(speed=100)
+            return None
         p._holding(0.0)
         self.seen = [s for s in self.seen if np.linalg.norm(s.xy - loose.center) > 0.012]
         return T_place
+
+    def lift_off(self, T_grip: np.ndarray, T_hover: np.ndarray) -> None:
+        """Up with a brick that lies on others, feeling how hard it holds on. If it is really on, it is let go again: Firm."""
+        from .geometry import to_pose
+        arm, zero, last = self.p.arm, self.rest(), []
+        arm.move_linear(to_pose(self.shifted(T_grip, z=0.012) @ self.p.T_ft), 0.010, wait=False)
+        try:
+            while arm.poll():
+                last = (last + [(self._force() - zero)[2]])[-3:]
+                if len(last) == 3 and np.median(last) < -PULL:
+                    arm.stop()
+                    break
+                self.p.sleep(0.002)
+            else:
+                return
+        except BaseException:
+            arm.stop()
+            raise
+        self.go(T_grip, SLOW)                             # nothing has come off yet: back to where it was
+        self.p.gripper.open(speed=30)
+        self.go(self.shifted(T_grip, z=0.020), SLOW)
+        self.go(T_hover, CARRY)
+        raise Firm(f"it holds on with more than {PULL:.0f} N, so it is on its studs")
 
     def place(self, brick: Brick, loose: Loose) -> Placed:
         """Take that loose brick, seen earlier, and press it on where the design says."""
         self.laps = {}
         self.lap(None)
         self.p.gripper.begin(1000)
-        T_place = self.grip(brick, loose)
-        if T_place is None:
-            self.p.log("the brick isn't where it was; looking at it again")
-            T_place = self.grip(brick, self.look_at(loose.center))
-            if T_place is None:
-                raise BuildError("nothing in the jaws, twice; opened and backed off")
+        self.source, self._pressed = loose, False
+        T_place = self.fetch(brick, loose)
         self.lap("fetch")
         return self.put(brick, T_place)
 
+    def fetch(self, brick: Brick, loose: Loose) -> np.ndarray:
+        """That loose brick, or if it can't be had, a spare. The flange pose for putting it down."""
+        why, T_place = "nothing in the jaws, twice; opened and backed off", None
+        try:
+            T_place = self.grip(brick, loose)
+            if T_place is None:
+                self.p.log("the brick isn't where it was; looking at it again")
+                T_place = self.grip(brick, self.look_at(loose.center))
+        except (VisionError, LimitError, PickError) as e:
+            if not self.mends:
+                raise
+            why = str(e)
+        if T_place is None and not self.mends:
+            raise BuildError(why)
+        if T_place is None:
+            self.count(brick, why)
+            self.seen = [s for s in self.seen if np.linalg.norm(s.xy - loose.center) > 0.012]
+            try:
+                return self.lost(brick, over_plate=False)
+            except GaveUp:
+                raise
+            except (VisionError, LimitError, PickError) as e:
+                self.give_up(brick, f"{why}; {e}")
+        return T_place
+
     def put(self, brick: Brick, T_place: np.ndarray) -> Placed:
         """The brick is in the hand; T_place is the flange pose that would set it on the stud tops."""
+        return self.finish(brick, lambda: self._put(brick, T_place))
+
+    def _put(self, brick: Brick, T_place: np.ndarray) -> Placed:
         p, top = self.p, self.plate_z + brick.layer * BRICK
+        self.known.pop(place_of(brick), None)             # from here on it may be there again
+        self.away, self.gap = self.away_from(brick), 0.0
         R = p.cal.T_base_table[:3, :3].T @ T_place[:3, :3]
+        self.T_held = T_place
         self.note("held", T_place)
         try:
             self.ready([self.shifted(T_place, z=HOVER)], "Over the target with the brick")
             self.lap("carry")
+            if self.mends and not self.has_brick(p.gripper.state()):
+                self.known[place_of(brick)] = "empty"     # it never got there: nothing to look or feel for
+                raise Astray("the brick fell out of the fingers on the way")
             seconds = 0.0
             for again in (True, False):
                 found, s, zero = self.search(T_place, top + TIP_CLEARANCE)
@@ -653,48 +936,573 @@ class Builder:
                 if deep >= IN:
                     break
                 if not again:                             # let go now, and the press would shove it aside (2026-12-23)
-                    raise BuildError(f"the brick is only {deep * 1000:.1f} mm onto the studs")
+                    raise InHand(f"the brick is only {deep * 1000:.1f} mm onto the studs")
                 p.log(f"  only {deep * 1000:.1f} mm onto the studs; looking for them again")
                 self.go(self.shifted(p.flange(), z=0.004), SLOW)
+            if not self.has_brick(p.gripper.state()):     # then it was the empty hand that went down so far
+                raise Astray("the brick slipped out of the fingers")
+        except (InHand, Astray) as e:
+            self.rise()
+            if isinstance(e, InHand) and self.has_brick(p.gripper.state()):
+                raise InHand(f"{e}. {p.arm.name} still holds the brick, clear of the plate") from None
+            if self.mends:
+                self.note("astray", T_place)
+            p._holding(None)
+            raise Astray(str(e)) from None
+        except (PickError, LimitError) as e:              # bumped into something, pushed too hard, couldn't feel properly
+            self.rise()
+            if not self.mends:
+                raise BuildError(f"{e}. {p.arm.name} still holds the brick, clear of the plate") from None
+            if self.has_brick(p.gripper.state()):
+                raise InHand(f"{e}. {p.arm.name} still holds the brick, clear of the plate") from None
+            self.note("astray", T_place)
+            p._holding(None)
+            raise Astray(str(e)) from None
         except ArmError as e:
             self.rise()
             raise BuildError(f"{e}. {p.arm.name} still holds the brick, clear of the plate") from None
         p.log(f"{deep * 1000:.1f} mm onto the studs after sliding {seconds:.1f} s, {np.round(found * 1000, 1)} mm from the aim")
         self.lap("fit")
-        T_on = self.shifted(T_place, *found)
+        T_on, before = self.shifted(T_place, *(found - self.beside)), self.learned                # where to press: over its middle
         self.note("let go", T_on)                         # first: if the gripper's answer gets lost, the brick is on all the same
-        p.gripper.open(speed=100)
+        p.gripper.open(speed=40)                          # not faster: a brick that sticks to one finger is flicked off
         p._holding(None)
         self.learned = self.learned + (R.T @ np.r_[found, 0.0])[:2]
         self.go(self.shifted(p.flange(), z=0.014), CARRY)
-        error, tilt = self.press_top(brick, T_on, top)
+        try:
+            return self._press(brick, T_on, found, seconds)
+        except BuildError:
+            self.learned = before                         # that wasn't where the studs are
+            raise
+
+    def _press(self, brick: Brick, T_on: np.ndarray, found=np.zeros(2), seconds: float = 0.0, ends: bool = False) -> Placed:
+        """It is on its studs, only not all the way."""
+        try:
+            error, tilt = self.press_top(brick, T_on, self.plate_z + brick.layer * BRICK, ends)
+            if self.mends:                                # nothing goes on it or beside it before that
+                self.check(brick)
+        except BuildError as e:
+            if self.mends:                                # never press there again without looking
+                self.note("astray", T_on)
+                if not isinstance(e, (InHand, Astray, GaveUp)):
+                    raise Astray(str(e)) from None
+            raise
+        return self._on(brick, Placed(error, tilt, found, seconds))
+
+    def _on(self, brick: Brick, r: Placed) -> Placed:
         self.note(None, None)
         self.lap("press")
         self.built.append(brick)
-        return Placed(error, tilt, found, seconds)
+        self.level(r.height_error)
+        return r
+
+    def level(self, error: float) -> None:
+        """The plate's height was felt once, with one touch. Felt too low, every brick seems too high, until one good brick doesn't pass
+        and is pressed and pulled for nothing (rehearsal, 2026-12-28). Three in a row that are on and all as much too high tell
+        that it is the reference. Only upwards, and once: bricks that sit low pass anyway."""
+        self.errors = [*self.errors, error][-3:]
+        up = float(np.median(self.errors))
+        if len(self.errors) == 3 and not self.levelled and up > LEVEL / 2 and max(self.errors) - min(self.errors) < 0.0002:
+            self.levelled = True
+            self.plate_z += up
+            self.p.log(f"  the last three bricks all read {up * 1000:.1f} mm high: so the plate is that much higher than it was felt")
+
+    # when it goes wrong
+
+    def finish(self, brick: Brick, step: Callable[[], Placed]) -> Placed:
+        """Do this step; as long as the brick isn't on and the arm can do something about it, do that. Never more than `mends`
+        times for one brick."""
+        while True:
+            try:
+                return step()
+            except (InHand, Astray) as e:
+                if not self.mends:
+                    raise
+                why = e
+            self.count(brick, str(why))
+            if isinstance(why, InHand) and "weren't found" in str(why):
+                self.learned = np.zeros(2)                # what straight bricks taught points the wrong way for a turned one: it may be that
+            try:
+                step = self.afresh(brick) if isinstance(why, InHand) else self.take_up(brick, why.high)
+            except (InHand, Astray) as e:
+                step = lambda e=e: (_ for _ in ()).throw(e)
+            except GaveUp:
+                raise
+            except (VisionError, LimitError, PickError) as e:       # that way didn't work: once more, from how things are now
+                self.p.log(f"  {e}")
+                self.rise()
+                again = (InHand if self.has_brick(self.p.gripper.state()) else Astray)(f"{str(why).split('; then: ')[0]}; then: {e}")
+                step = lambda e=again: (_ for _ in ()).throw(e)
+
+    def count(self, brick: Brick, why: str) -> None:
+        n = self.tries[brick] = self.tries.get(brick, 0) + 1
+        if n > self.mends:
+            self.give_up(brick, f"{why}. That was try {n}")
+        self.p.log(f"  {why}. Putting it right ({n} of at most {self.mends})")
+
+    def give_up(self, brick: Brick, why: str) -> None:
+        self.rise()
+        raise GaveUp(why)
+
+    def claim(self, brick: Brick) -> None:
+        """Before leaving the plan: with two arms, the other one has to be out of the way."""
+
+    def off(self, brick: Brick, at: Loose, near: float = OTHER_STUD, straight: float = OTHER_WAY) -> str | None:
+        """How it lies wrong; None if it doesn't."""
+        d = at.center - self.grid.at(*brick.middle)
+        m = math.pi / 2 if brick.size[0] == brick.size[1] else math.pi
+        turn = (at.yaw - self.grid.yaw - brick.turn + m / 2) % m - m / 2
+        if np.linalg.norm(d) <= near and abs(turn) <= straight:
+            return None
+        along = self.grid.yaw + brick.turn
+        way = np.array([[math.cos(along), math.sin(along)], [-math.sin(along), math.cos(along)]]) @ d * 1000
+        return (f"it is {np.linalg.norm(d) * 1000:.0f} mm beside its place and {abs(math.degrees(turn)):.0f} deg askew "
+                f"({way[0]:+.1f} along it, {way[1]:+.1f} across)")
+
+    def between_studs(self, brick: Brick, at: Loose) -> bool:
+        """No brick can be pressed on there: that is never a whole number of studs from its place. Brick 13 of the house was right and was
+        taken off again and again because the camera said 10.0 mm along and 1.5 across (2026-12-28)."""
+        a = self.grid.yaw + brick.turn
+        d = np.array([[math.cos(a), math.sin(a)], [-math.sin(a), math.cos(a)]]) @ (at.center - self.grid.at(*brick.middle))
+        return bool(np.linalg.norm(d - PITCH * np.round(d / PITCH)) > 0.0018)
+
+    def look_on(self, brick: Brick, views: int = 4, at=None, top: float | None = None) -> Loose:
+        """Where that brick of the design really is. Looks from as high over the tallest brick as otherwise over the table.
+        at, top: look there on the plate instead of at its place, and it lies at that height."""
+        want = (self.grid or self.plate).at(*brick.middle) if at is None else at
+        top, why = self.plate_z + brick.layer * BRICK if top is None else top, None
+        lift = self.plate_z + BRICK * (1 + max([brick.layer, *(o.layer for o in self.built)]))
+        turns = sorted(TURNS, key=lambda t: t != self.turn)
+        ways = ([self.shifted(T, z=lift) for T in self.views(spot, self.plate.yaw, t, d)] for straight in (False, True)
+                for d in LOOKS for t in turns for spot in ([want] if straight else self.off_centre(want, t)))
+        looked = 0
+        for options in (w for w in ways if self.p.ws is None or self.reachable(w)):
+            if looked == views:
+                break
+            try:
+                self.p.joint_move(options, "Look at the brick on the plate")
+            except LimitError as e:                       # that says nothing about the brick
+                why = why or e
+                continue
+            looked += 1
+            try:
+                at = self.see_on(brick, want, top)
+            except VisionError as e:
+                why = e if why is None or isinstance(why, (Missing, LimitError)) else why
+                self.p.log(f"  {e}" + ("; looking again from the side" if looked < views else ""))
+                continue
+            if any(np.linalg.norm(o.xy - at.center) < 0.010 for o in self.standing(brick)) or self.is_built(brick, at):
+                # then this one isn't there: find_on feels whether that is so
+                why = Missing("only bricks that are already on are to be seen there") if why is None or isinstance(why, LimitError) else why
+                continue
+            return at
+        raise why or LimitError("no camera angle works there")
+
+    def can_lie_there(self, brick: Brick, at: Loose) -> bool:
+        """Is there a brick below its middle to hold it up at its height? Else it is lower down than it was looked for (brick 20 of the
+        house lay on the plate beside the wall, and the jaws closed three times in the air above it, 2026-12-25)."""
+        if not brick.layer:
+            return True
+        g = self.grid or self.plate
+        c, s = math.cos(g.yaw), math.sin(g.yaw)
+        d = at.center - g.origin
+        col, row = (c * d[0] + s * d[1]) / PITCH, (-s * d[0] + c * d[1]) / PITCH
+        return any(o.layer == brick.layer - 1 and o.col - 1.0 <= col <= o.col + o.cols and o.row - 1.0 <= row <= o.row + o.rows for o in self.built)
+
+    def is_built(self, brick: Brick, at: Loose) -> bool:
+        """Is that one of the bricks below or beside its place, seen from above, rather than the one looked for? They are lower, so
+        they seem up to a few mm off their places."""
+        g = self.grid or self.plate
+        if np.linalg.norm(at.center - g.at(*brick.middle)) < 0.012:
+            return False
+        return any(o.layer <= brick.layer and at.colour in (None, o.colour) and o.size == tuple(at.studs)
+                   and np.linalg.norm(g.at(*o.middle) - at.center) < 0.010 for o in self.built if o != brick)
+
+    def find_on(self, brick: Brick) -> Loose:
+        """look_on, but Missing only if there is nothing to feel either: a lamp's reflection can hide a whole 2x2."""
+        try:
+            return self.look_on(brick)
+        except Missing as e:
+            high = self.touch(brick)                      # raises Missing if nothing is there
+            raise VisionError(f"{e} to be seen, but " + ("nobody can feel for it" if high is None else "something is there")) from None
+
+    def check(self, brick: Brick) -> None:
+        """It went down all right; is it the right one, on the right studs? What the camera can't tell is left as it is."""
+        try:
+            at = self.look_on(brick, 1)
+        except (VisionError, LimitError) as e:            # Missing too: it was just felt there
+            self.p.log(f"  the camera can't tell whether it is right ({e}); its height was")
+            return
+        if (wrong := self.off(brick, at)) and self.sure:
+            if self.between_studs(brick, at):
+                self.p.log(f"  the camera says {wrong}; but it is all the way down, and there are no studs there: the camera is wrong, it stays")
+                return
+            raise Astray(wrong)
+        if odd := self.other_colour(brick, at):           # its colour was seen before it was gripped; here a lamp may be on it
+            self.p.log(f"  on the plate {odd} by the camera; it was the right colour on the table, so it stays")
+
+    @staticmethod
+    def other_colour(brick: Brick, at: Loose) -> str | None:
+        return f"it is {at.colour}, not {brick.colour}" if brick.colour and at.colour and at.colour != brick.colour else None
+
+    def over(self, brick: Brick, height: float) -> list[np.ndarray]:
+        """Flange poses with the fingertips there over the middle of the brick's place."""
+        b = BrickPose(self.grid.at(*brick.middle), self.grid.yaw + brick.turn, 0.032, 0.016, None)
+        return grasp_flange(self.p.cal, b, self.p.flange(), height)
+
+    def touch(self, brick: Brick) -> float | None:
+        """How much too high its top is, felt lightly with closed fingertips. None: no room for them there."""
+        want = self.plate_z + (brick.layer + 1) * BRICK
+        around = {(c, r) for c in range(brick.col - 2, brick.col + brick.cols + 2) for r in range(brick.row - 2, brick.row + brick.rows + 2)}
+        if any(o.layer > brick.layer and o.studs() & around for o in self.built):
+            return None
+        a = self.grid.yaw + brick.turn
+        self.p.gripper.move(0, speed=100)
+        T = self.ready([self.shifted(T, 0.004 * math.cos(a), 0.004 * math.sin(a), HOVER) for T in self.over(brick, want)], "Over the brick to feel")
+        try:
+            z, _ = self.feel(T, want, slow=0.030)         # another brick may lie on it
+        except BuildError as e:
+            if str(e).startswith("nothing there"):
+                raise Missing(str(e)) from None
+            raise
+        except PickError:                                 # something came a lot sooner
+            return 0.006
+        finally:
+            self.rise()
+        return z - want
+
+    def take_up(self, brick: Brick, high: float | None = None) -> Callable[[], Placed]:
+        """It is on the plate somewhere, not as it should be. Looks first; returns what to do then."""
+        p, top = self.p, self.plate_z + brick.layer * BRICK
+        self.built = [o for o in self.built if o != brick]
+        p.gripper.open(speed=100)
+        p._holding(None)
+        self.rise()
+
+        def both_ends():
+            self._pressed = True
+            p.log(f"  it is in its place, {high * 1000:.1f} mm too high: pressing both ends")
+            T_on = self.over(brick, top + TIP_CLEARANCE)[0]
+            p.gripper.move(0, speed=100)
+            self.ready([self.shifted(T_on, z=HOVER)], "Over the brick to press")
+            return lambda: self._press(brick, T_on, ends=True)
+        partly = high is not None and -DEEP <= high <= CAUGHT and not self._pressed
+        try:
+            if place_of(brick) in self.known:             # felt once is enough (2026-12-28: the same empty place was felt five times)
+                raise Missing("its place is empty, as found before")
+            at = self.find_on(brick)
+            if not self.can_lie_there(brick, at):
+                raise Missing(f"{self.off(brick, at)}, with nothing under it there: it fell off")
+            if high is None and self.off(brick, at) and self.between_studs(brick, at):
+                high = self.touch(brick)                  # raises Missing if nothing is at its place
+                if high is not None and is_down(high):
+                    p.log(f"  the camera says {self.off(brick, at)}, but it is felt in its place, all the way down: it is on")
+                    return lambda: self._on(brick, Placed(high, 0.0, np.zeros(2), 0.0))
+            other = self.other_colour(brick, at)
+            if self.off(brick, at, NEAR, STRAIGHT) is None:
+                if high is None:
+                    high = self.touch(brick)
+                if high is not None and is_down(high) and not other:
+                    p.log("  it is on after all")
+                    return lambda: self._on(brick, Placed(high, 0.0, np.zeros(2), 0.0))
+                if high is not None and -DEEP <= high <= CAUGHT and not other and not self._pressed:
+                    return both_ends()
+        except Missing as e:
+            p.log(f"  {e}")
+            self.known.setdefault(place_of(brick), "empty")
+            self.keep()
+            T = self.lost(brick)
+            return lambda: self._put(brick, T)
+        except VisionError:
+            if not partly:
+                raise
+            return both_ends()                            # that far down, the studs have it: it can't be anywhere else
+        why = other or self.off(brick, at, NEAR, STRAIGHT) or "it lies on top of the studs"
+        p.log(f"  {why}: taking it off")
+        if self.seen_on is not None:                      # to see afterwards whether the camera was right
+            self._keep(*self.seen_on, at.center, brick.colour, f"on the plate: {why}")
+        try:
+            wrong = self.off(brick, at) if self.sure else None
+            T = self.grip(brick, at, top)
+        except Firm as e:
+            if wrong:
+                self.give_up(brick, f"{ASK}: {wrong}, and it holds on. Take it off by hand and lay it with the loose bricks of the same arm")
+            p.log(f"  {e}: it stays; pressing it instead")
+            T_on = self.over(brick, top + TIP_CLEARANCE)[0]
+            p.gripper.move(0, speed=100)
+            self.ready([self.shifted(T_on, z=HOVER)], "Over the brick to press")
+            return lambda: self._press(brick, T_on, ends=True)
+        if T is None:
+            self.note("astray", self.over(brick, top + TIP_CLEARANCE)[0])
+            raise Astray("couldn't get hold of it")
+        if other:
+            self.T_held = T
+            self.set_down(brick)
+            T = self.fresh(brick)
+        return lambda: self._put(brick, T)
+
+    def lost(self, brick: Brick, over_plate: bool = True) -> np.ndarray:
+        """It is neither in the hand nor where it should be. Finds it, or takes another; the flange pose for putting it down."""
+        self.claim(brick)
+        self.rise()
+        over_plate = over_plate and self.known.get(place_of(brick)) not in ("looked", "searched")
+        if over_plate and (at := self.fallen(brick)) is not None:
+            self.p.log("  it lies on the plate")
+            T = self.pick_up(brick, at)
+            if T is not None:
+                return T
+            # One try, then another brick (the user's rule, 2026-12-28: it was tried three times, and then a person was asked).
+            self.stray(brick, at)
+        elif over_plate:
+            self.known[place_of(brick)] = "looked"
+        given_up_on = self.known.get(place_of(brick)) == "searched"
+        if given_up_on and (any(fits(brick, s) for s in self.spares) or self.meant_for_later(brick)):
+            self.p.log("  taking another one instead")
+            return self.replacement(brick)
+        for s in self.hunt():
+            self.seen = [*self.seen, s]                   # it lies there now: no finger may come down on it
+            if not fits(brick, s):
+                continue
+            try:
+                at = self.look_at(s.xy)
+                if not self.plans(brick, at.center, at.yaw, at.studs):
+                    raise BuildError("out of reach")
+                self.restock(at)
+                self.source = at
+                T = self.grip(brick, at)
+            except (VisionError, LimitError, BuildError) as e:
+                self.p.log(f"  a brick lies loose there, but: {e}")
+                continue
+            if T is not None:
+                self.p.log("  found it on the table")
+                return T
+        self.p.log("  it isn't to be found")
+        if over_plate and not given_up_on:
+            self.sweep(brick)
+        return self.replacement(brick)
+
+    def pick_up(self, brick: Brick, at: Loose) -> np.ndarray | None:
+        """The brick that fell on the plate. None if it can't be had: on its side, wedged, or out of reach."""
+        try:
+            return self.grip(brick, at, self.plate_z, 0)
+        except (Firm, BuildError, LimitError, PickError) as e:
+            if isinstance(e, GaveUp):
+                raise
+            self.p.log(f"  {e}")
+            self.rise()
+            if self.has_brick(self.p.gripper.state()):
+                raise                                     # it has it after all: that is for finish
+            return None
+
+    def stray(self, brick: Brick, at: Loose) -> None:
+        """Leave that one lying on the plate, and remember it. Asks for help if it is in the way of what still has to go on."""
+        g = self.grid or self.plate
+        c, s = math.cos(g.yaw), math.sin(g.yaw)
+        self.strays.append((np.array([[c, s], [-s, c]]) @ (np.asarray(at.center, float) - g.origin) / PITCH).round(2).tolist())
+        self.known[place_of(brick)] = "searched"
+        self.note("astray", self.over(brick, self.plate_z + brick.layer * BRICK + TIP_CLEARANCE)[0])
+        self.p.log("  can't pick that one up: it stays where it is")
+        if any(o.layer * BRICK < 0.018 and np.linalg.norm(g.at(*o.middle) - at.center) < STRAY_CLEAR for o in self.to_come(brick)):
+            self.give_up(brick, f"{ASK}: it fell on the plate, can't be picked up, and is in the way there. Take it off and lay it flat with the "
+                                "loose bricks of the same arm")
+
+    def to_come(self, brick: Brick) -> list[Brick]:
+        """What still has to go on."""
+        return [brick]
+
+    def replacement(self, brick: Brick) -> np.ndarray:
+        try:
+            return self.fresh(brick)
+        except GaveUp:
+            raise
+        except BuildError as e:
+            for at in self.meant_for_later(brick)[::-1]:  # the last one first: until then a person may have laid another
+                self.p.log("  no spare left: taking one that was meant for later")
+                try:
+                    at = self.look_at(at.center)
+                    if self.plans(brick, at.center, at.yaw, at.studs):
+                        self.restock(at)
+                        self.source = at
+                        if (T := self.grip(brick, at)) is not None:
+                            return T
+                except (VisionError, LimitError, BuildError) as why:
+                    self.p.log(f"  that one is no use: {why}")
+            self.give_up(brick, f"{ASK}: {e}. Lay one flat with the loose bricks of the same arm")
+
+    def meant_for_later(self, brick: Brick) -> list[Loose]:
+        """Loose bricks of the same kind that other bricks of the plan were to get."""
+        return []
+
+    def keep(self) -> None:
+        """Writes the notes, where there are any."""
+
+    def fallen(self, brick: Brick) -> Loose | None:
+        """The brick, if it lies somewhere on the free part of the plate. From both sides of the model: it hides what is behind it."""
+        g, m = self.grid or self.plate, (PLATE_STUDS - 1) / 2
+        lift, pictures = self.plate_z + BRICK * max([1, *(o.layer + 1 for o in self.built)]), []
+        self.p.gripper.begin(1000)
+        found, share = [], 0.0
+        for n, (col, row) in enumerate(((m, 2 * m - 4), (m, 4), (m, m), (4, 4), (2 * m - 4, 2 * m - 4), (4, 2 * m - 4), (2 * m - 4, 4))):
+            if n > 2 and (found or share >= PLATE_SEEN):  # three are enough, unless the arm can't get far enough to one side
+                break
+            for d, t in ((d, t) for d in LOOKS[::-1] for t in TURNS):
+                ways = [self.shifted(T, z=lift) for T in self.views(g.at(col, row), self.plate.yaw, t, d)]
+                if self.p.ws is None or self.reachable(ways):
+                    try:
+                        self.p.joint_move(ways, "Look over the plate")
+                    except LimitError:
+                        continue
+                    pictures.append(self._picture())
+                    break
+            if n > 1 and pictures:
+                found, share = self.see_strays(brick, pictures)
+        for rough in found:
+            if any(np.linalg.norm(rough - g.at(*o)) < 0.020 for o in self.strays):
+                continue                                  # one that couldn't be picked up before
+            try:
+                return self.look_on(brick, at=rough, top=self.plate_z)      # raises if it can't be made out: then nothing goes on
+            except Missing as e:                          # only a reflection
+                self.p.log(f"  {e}")
+        if share < PLATE_SEEN:
+            raise VisionError(f"only {share:.0%} of the free plate can be seen, so it may lie behind the model")
+        return None
+
+    def hunt(self) -> list[Seen]:
+        """Bricks on the table that weren't there before, seen from above."""
+        return []
+
+    def sweep(self, brick: Brick) -> None:
+        """Feel that nothing lies on top of what is built."""
+        for o in self.built:
+            if o == brick or any(x.layer == o.layer + 1 and x.studs() & o.studs() for x in self.built):
+                continue
+            try:
+                high = self.touch(o)
+            except Missing:
+                raise BuildError(f"the {o.colour or ''} brick at {o.col}, {o.row} on layer {o.layer + 1} isn't there any more") from None
+            if high is not None and not -DEEP <= high <= 2 * LEVEL:
+                raise BuildError(f"something lies on the {o.colour or ''} brick at {o.col}, {o.row} on layer {o.layer + 1}, or it came loose")
+
+    def set_down(self, brick: Brick) -> Loose:
+        """The held brick back on the table, where it came from, or if that isn't free any more, at a free place near there."""
+        first, g, why = self.source, self.grid, "no free place on the table is known for it"
+        if first is None:
+            raise BuildError(why)
+        held = BrickPose(g.at(*brick.middle), g.yaw + brick.turn, 0.032, 0.016, None)
+        near = [np.zeros(2)] + [r * np.array([math.cos(a), math.sin(a)]) for r in (0.05, 0.08, 0.11) for a in np.arange(0, 2 * math.pi, math.pi / 4)]
+        for step in near:
+            spot = replace(first, center=np.asarray(first.center, float) + step)
+            if not self.grip_yaws(spot.center, spot.yaw, brick.size, self.seen) or any(np.linalg.norm(o.xy - spot.center) < 0.03 for o in self.seen):
+                why = "no place on the table near where it came from is free"
+                continue
+            if step.any() and (np.linalg.norm(spot.center - g.at(15.5, 15.5)) < PLATE_STUDS / 2 * PITCH * 1.45 + 0.03 or not self.p.on_table(spot.center)):
+                continue                                  # on the plate, or off the table
+            ways = [self.carry(self.T_held, held, spot.center, spot.yaw - held.yaw + half, 0.001 - self.plate_z - brick.layer * BRICK) for half in (0.0, math.pi)]
+            ways = [T for T in ways if self.p.ws is None or self.hover(T) is not None]
+            if ways:
+                break
+            why = "the arm can't put it back on the table from this grip"
+        else:
+            raise BuildError(why)
+        self.restock(replace(spot, studs=brick.size))     # first: if this is cut short, that is where to look
+        above = [self.shifted(T, z=HOVER) for T in ways]
+        used = self.p.joint_move(above, "Back to the table with the brick")
+        T = ways[next(i for i, x in enumerate(above) if x is used)]
+        self.go(self.shifted(T, z=0.020), CARRY)
+        self.land(T)
+        self.p.gripper.open(speed=30)                     # gently: it must not be flicked over
+        self.p._holding(None)
+        self.go(self.shifted(self.p.flange(), z=0.020), SLOW)
+        self.go(used, CARRY)
+        self.seen = [*self.seen, Seen(spot.center, spot.colour, spot.yaw, brick.size)]
+        return spot
+
+    def land(self, T: np.ndarray) -> None:
+        """Down with the held brick until it is felt to stand on the table; T is where that should be. Let go any higher it tips
+        over onto its side (brick 16 of the house, 2026-12-25): how high it sits in the fingers isn't known exactly."""
+        self.go(self.shifted(T, z=0.008), SLOW, guarded=True)
+        _, f = self.push(0.008 + 0.014, TOUCH, self.rest())
+        if f < TOUCH:
+            self.rise()
+            raise BuildError("the table wasn't felt under the brick" if self.has_brick(self.p.gripper.state()) else "the brick fell out of the fingers")
+
+    def afresh(self, brick: Brick) -> Callable[[], Placed]:
+        """It is in the hand and won't go on: most likely it sits crooked in the jaws. Grip it anew, or take another one."""
+        spot, T = self.set_down(brick), None
+        if self.tries.get(brick, 0) > 1:
+            try:
+                T = self.fresh(brick)
+            except BuildError as e:
+                self.p.log(f"  {e}; the same one once more")
+        if T is None:
+            try:
+                at = self.look_at(spot.center)
+                self.restock(at)
+                T = self.grip(brick, at)
+            except (VisionError, LimitError, PickError) as e:         # it tipped over, or was dragged along: it is on the table, not on the model
+                if isinstance(e, GaveUp):
+                    raise
+                self.p.log(f"  {e}; it was just put down there")
+        if T is None:
+            T = self.lost(brick, over_plate=False)
+        return lambda: self._put(brick, T)
+
+    def fresh(self, brick: Brick) -> np.ndarray:
+        """Another loose brick of the kind, in the hand. The flange pose for putting it down."""
+        self.claim(brick)
+        while (s := next((s for s in self.spares if fits(brick, s)), None)) is not None:
+            self.spares = [o for o in self.spares if o is not s]
+            try:
+                at = self.look_at(s.xy)
+                if not self.plans(brick, at.center, at.yaw, at.studs):
+                    continue
+                self.restock(at)
+                self.source = at
+                T = self.grip(brick, at)
+            except (VisionError, LimitError, BuildError) as e:
+                self.p.log(f"  that spare is no use: {e}")
+                continue
+            if T is not None:
+                return T
+        raise BuildError("there is no spare " + " ".join(filter(None, (brick.colour, "2x2" if brick.size == (2, 2) else "2x4"))) + " brick left")
 
     def go_on(self, brick: Brick, hand: tuple[str, np.ndarray], loose: Loose | None = None) -> Placed:
         """Finish a brick a stopped run left in the hand, or put down but not pressed yet. loose: where it was fetched."""
         state, T = hand
         self.laps = {}
         self.lap(None)
-        if state == "let go":
+        self._pressed = False
+        self.source = loose or self.source
+        if state != "held":
             self.p.gripper.open(speed=100)
         self.rise()
         if state == "held":
-            if not self.has_brick(self.p.gripper.state()):
-                if loose is not None:                     # stopped just before the jaws had it
-                    return self.place(brick, loose)
+            if self.has_brick(self.p.gripper.state()):
+                self.p._holding(0.0)
+                if loose is not None:                     # the notes still list it where it lay, but it is in the hand: that place is free
+                    self.seen = [s for s in self.seen if np.linalg.norm(s.xy - loose.center) > 0.012]
+                return self.put(brick, T)
+            if loose is not None:                         # stopped just before the jaws had it
+                return self.place(brick, loose)
+            if not self.mends:
                 raise BuildError("the brick isn't in the hand any more. Put it with the loose ones and start again with --look")
-            self.p._holding(0.0)
-            return self.put(brick, T)
-        self.p.gripper.move(0, speed=100)
-        self.ready([self.shifted(T, z=HOVER)], "Over the brick to press")
-        error, tilt = self.press_top(brick, T, self.plate_z + brick.layer * BRICK)
-        self.note(None, None)
-        self.lap("press")
-        self.built.append(brick)
-        return Placed(error, tilt, np.zeros(2), 0.0)
+        if state == "let go":
+            def step():
+                self.p.gripper.move(0, speed=100)
+                self.ready([self.shifted(T, z=HOVER)], "Over the brick to press")
+                return self._press(brick, T)
+            return self.finish(brick, step)
+        return self.finish(brick, lambda: self._again(brick))
+
+    def _again(self, brick: Brick) -> Placed:
+        """On the plate, nobody knows how: look, and do what it takes."""
+        try:
+            step = self.take_up(brick)
+        except (InHand, Astray, GaveUp):
+            raise
+        except (VisionError, LimitError, PickError) as e:
+            self.give_up(brick, str(e))
+        return step()
 
     def carry(self, T_grip: np.ndarray, got: BrickPose, target: np.ndarray, turn: float, top: float) -> np.ndarray:
         """The flange pose that puts the brick gripped at `got` on `target`, turned by that much, its underside on the stud tops."""
@@ -728,12 +1536,32 @@ class Builder:
 
     def search(self, T_place: np.ndarray, expect: float) -> tuple[np.ndarray, float, np.ndarray]:
         """Lower the brick until it touches and slide it until it drops in. (offset, seconds, free-air force)"""
+        away, gap, more = self.away, GAP if self.away.any() else 0.0, [0.0015, 0.0015] if self.away.any() else []
         for left in (2, 1, 0):
             try:
-                first, zero = self.feel(self.shifted(T_place, z=HOVER) if left == 2 else self.shifted(T_place, z=0.004), expect, slack=0.003)
+                while True:
+                    T_down = self.shifted(T_place, *(away * gap))
+                    try:
+                        first, zero = self.feel(self.shifted(T_down, z=HOVER) if left == 2 else self.shifted(T_down, z=0.004), expect, slack=0.003)
+                        break
+                    except PickError as e:                # an edge in the way: the arm is back above it
+                        if isinstance(e, BuildError) or not str(e).startswith("touched something"):
+                            raise
+                        if not more:
+                            raise InHand(str(e)) from None
+                        gap += more.pop()
+                        self.p.log(f"  {e}; coming down {gap * 1000:.1f} mm away from the brick beside it")
+                self.gap = gap
                 if first < expect - 0.001:                # it went in at the first touch
                     base = inverse(self.p.cal.T_base_table)
-                    return (base @ self.p.flange())[:2, 3] - (base @ T_place)[:2, 3], 0.0, zero
+                    found = (base @ self.p.flange())[:2, 3] - (base @ T_place)[:2, 3]
+                    if found @ away <= gap / 2:
+                        return found, 0.0, zero
+                    # Still as far from the brick beside it as it came down: caught on a stud's edge, and no press gets it on from
+                    # there (brick 22, twice, 2026-12-28). Just clear of the studs, over against that brick, and only then down.
+                    self.p.log(f"  it went in {found @ away * 1000:.1f} mm away from the brick beside it: sliding it over first")
+                    self.go(self.shifted(self.p.flange(), z=expect + CLEAR - self.height()), SLOW)
+                    return *self._slide(T_place, expect, scoot=True), zero
                 return *self._slide(T_place, first), zero
             except LinkDropped as e:
                 if not left:
@@ -742,18 +1570,36 @@ class Builder:
                 self.p.sleep(0.5)
                 self.p.line(self.shifted(self.p.flange(), z=0.003), SLOW)
 
-    def _slide(self, T_place: np.ndarray, first: float) -> tuple[np.ndarray, float]:
+    def _slide(self, T_place: np.ndarray, first: float, scoot: bool = False) -> tuple[np.ndarray, float]:
+        """scoot: it hangs just over the studs; first across to the brick beside it at that height, then down and search."""
         base = inverse(self.p.cal.T_base_table)
         offset, slid, held, last = np.zeros(3), 0.0, 0.0, []
         start = (base @ self.p.flange())[:2, 3]
-        zero = self.zero
+        lands = scoot                                     # the height it was given is what it should be, not what was felt
+        zero, over, wall = self.zero, -self.away, None    # over: towards the brick beside it; wall: how far that lets it go
         with self.nudging() as send:
             for n in range(int(60 / TICK)):
                 last = (last + [self._force() - zero])[-3:]
                 f = np.median(last, axis=0)
                 if last[-1][2] > HARD_LIMIT or np.hypot(*f[:2]) > SIDE_LIMIT:
-                    raise BuildError(f"too much force while sliding ({last[-1][2]:.0f} N down, {np.hypot(*f[:2]):.0f} N sideways)")
-                if n * TICK > 0.3 and np.hypot(*f[:2]) > KEYED:
+                    raise InHand(f"too much force while sliding ({last[-1][2]:.0f} N down, {np.hypot(*f[:2]):.0f} N sideways)")
+                sideways = np.hypot(*f[:2])
+                if scoot:
+                    if sideways > KEYED:                  # it is against that brick
+                        wall = slid - 0.0002
+                    slid = min(slid + SLIDE * TICK, self.gap)
+                    offset[:2] = over * (slid if wall is None else max(wall, 0.0))
+                    send(offset)
+                    if wall is not None or slid >= self.gap:
+                        scoot, slid = False, self.gap
+                    continue
+                if lands and f[2] > 0.5 * SEARCH_PUSH:    # a stack can stand up to 1 mm lower than on paper: count from where it touches
+                    lands = False
+                    if abs(self.height() - first) < 0.001:
+                        first = self.height()
+                if n * TICK > 0.3 and sideways > KEYED and over.any() and first - self.height() < 0.0004 and -f[:2] @ over > 0.7 * sideways:
+                    wall = (offset[:2] @ over) - 0.0002   # not the studs: it leans against the brick beside it
+                elif n * TICK > 0.3 and sideways > KEYED:
                     offset[:2] = (base @ self.p.flange())[:2, 3] - start
                     for _ in range(int(0.8 / TICK)):      # the studs have it: give way to them
                         side = (self._force() - zero)[:2]
@@ -761,7 +1607,7 @@ class Builder:
                         send(offset)
                     break
                 sunk = first - self.height()
-                if sunk > SUNK:
+                if sunk > SUNK + 0.001 * lands:           # nothing felt yet: only what is deeper than any low stack counts
                     break
                 searching = n * TICK > 0.3                # before that, just push
                 if n == int(0.3 / TICK) and sunk < 0.0004:
@@ -776,18 +1622,29 @@ class Builder:
                     if not falling:
                         held = 0.0
                     slid += SLIDE * TICK
-                    at = spiral(slid)
+                    at = np.zeros(2) if slid < self.gap else spiral(slid - self.gap)       # first over to where it should go
                     if at is None:
-                        raise BuildError(f"the studs weren't found within {REACH * 1000:.1f} mm of the aim")
-                    offset[:2] = at
+                        raise InHand(f"the studs weren't found within {REACH * 1000:.1f} mm of the aim")
+                    at = at + over * min(slid, self.gap)
+                    offset[:2] = at if wall is None else at - over * max(at @ over - wall, 0.0)
                 offset[2] += np.clip(YIELD * (f[2] - SEARCH_PUSH), -0.003, 0.003) * TICK
                 offset[2] = np.clip(offset[2], -STUD - 0.0015, 0.002)
                 send(offset)
             else:
-                raise BuildError("the brick neither dropped in nor finished its search")
+                raise InHand("the brick neither dropped in nor finished its search")
         if not self.has_brick(self.p.gripper.state()):
-            raise BuildError("the brick slipped out of the fingers while pressing")
+            raise Astray("the brick slipped out of the fingers while pressing")
         return (base @ self.p.flange())[:2, 3] - (base @ T_place)[:2, 3], n * TICK
+
+    def away_from(self, brick: Brick) -> np.ndarray:
+        """Unit vector, table frame, away from the brick that adjoins an end of this one's place; zeros for none, or one at both."""
+        b, built = (brick.over(), [o.over() for o in self.built]) if brick.turn else (brick, self.built)
+        there = [o for o in built if o.layer == b.layer and o.row < b.row + b.rows and b.row < o.row + o.rows]
+        after, before = any(o.col == b.col + b.cols for o in there), any(o.col + o.cols == b.col for o in there)
+        if after == before:
+            return np.zeros(2)
+        a = (self.grid or self.plate).yaw + (math.pi / 2 if brick.turn else 0.0)
+        return (-1 if after else 1) * np.array([math.cos(a), math.sin(a)])
 
     def neighbour(self, brick: Brick) -> int:
         """+1 or -1: the end (along its length) that adjoins a brick already there; 0 if neither does."""
@@ -803,9 +1660,10 @@ class Builder:
                     return -1
         return 0
 
-    def press_top(self, brick: Brick, T_at: np.ndarray, top: float) -> tuple[float, float]:
+    def press_top(self, brick: Brick, T_at: np.ndarray, top: float, ends: bool = False) -> tuple[float, float]:
         """Closed fingertips on top, once in the middle. Only if that leaves it off its height: near the neighbour, if there is
-        one, and in the middle again. T_at: the flange pose at which the brick was let go. (height error, change by pressing again)"""
+        one, and in the middle again. T_at: the flange pose at which the brick was let go. (height error, change by pressing again)
+        ends: press both ends of it in any case."""
         p, want = self.p, top + BRICK                     # its stud tops, once it is fully on
         try:
             p.gripper.begin(0)                            # they close on the way there
@@ -817,23 +1675,31 @@ class Builder:
             if way @ [math.cos(self.grid.yaw + brick.turn), math.sin(self.grid.yaw + brick.turn)] * (side or 1) < 0:
                 way = -way
             far = 0.012 if brick.size[0] > 2 else -0.004
-            z = []
-            for d in (0.004, *([far] if side else []), 0.004):       # always on two studs, never between four
+            z, both = [], [0.004, *([0.012, -0.012] if brick.size[0] > 2 else [-0.004]), 0.004]        # always on two studs, never between four
+            first = both if ends else [0.004, *([far] if side else []), 0.004]
+            for d in (*first, *both[1:]):                 # the second lot only if it is needed, and only once
                 if z:
                     self.go(self.shifted(p.flange(), z=0.003), SLOW)                         # clear of the studs before going sideways
                 self.go(self.shifted(T_top, *(way * d), z=0.003), CARRY if not z else SLOW)
                 if not z:
                     p.gripper.move(0, speed=100)          # closed for certain before they touch anything
                 z.append(self.press(want))
-                if len(z) == 1 and abs(z[0] - want) <= LEVEL:
+                if len(z) == 1 and is_down(z[0] - want) and not ends:
                     break
+                if len(z) == len(first):
+                    if ends or not self.mends or not LEVEL < z[-1] - want <= CAUGHT:
+                        break
+                    # The studs have it, one end is still up: 16, 21, 27 and 29 of the house stopped 1.0 to 1.1 mm up. Both ends now, while
+                    # the hand is here. Looking first cost a repair, and a camera that took it for 4 mm off had it pulled out again.
+                    p.log(f"  still {(z[-1] - want) * 1000:.1f} mm up: pressing both ends")
+                    self._pressed = True
         finally:
             self.rise()
         error = z[-1] - want
         tilt = z[-1] - z[0]
         p.log(f"pressed {len(z)}x: top is {error * 1000:+.1f} mm from fully on")
-        if abs(error) > LEVEL:
-            raise BuildError(f"the brick isn't fully on: its top is {error * 1000:+.1f} mm off")
+        if not is_down(error):
+            raise Astray(f"the brick isn't fully on: its top is {error * 1000:+.1f} mm off", error)
         return error, tilt
 
     def press(self, want: float) -> float:
@@ -842,7 +1708,7 @@ class Builder:
         arm, zero = self.p.arm, self.rest()
         z, f = self.push(self.height() - want + 0.002, PRESS, zero, PRESS_SPEED)
         if f < TOUCH:
-            raise BuildError("there is no brick where it was put down")
+            raise Astray("there is no brick where it was put down")
         try:
             arm.move_linear(to_pose(self.shifted(self.p.flange(), z=0.003) @ self.p.T_ft), 0.005, wait=False)
             seen, busy = [], True
@@ -902,6 +1768,12 @@ class Plan:
     q_grip: np.ndarray | None
     q_place: np.ndarray | None
     travel: float
+    beside: tuple[float, float] = (0.0, 0.0)              # m, the hand over the target against the brick's middle there
+
+
+def is_down(error: float) -> bool:
+    """error: a pressed brick's top against where it should be, m."""
+    return -DEEP <= error <= LEVEL
 
 
 def fits(brick: Brick, spot: Seen) -> bool:
@@ -925,7 +1797,7 @@ def rehearse(b: Builder, todo: list[Brick], loose: list[np.ndarray]) -> list[int
                 if k in out or not fits(brick, b.spot(loose[k])):
                     continue
                 try:
-                    b.choose_view(loose[k])               # raises if the wrist camera can't get over it
+                    b.sight(loose[k])                     # raises if the wrist camera can't get a look at it
                 except LimitError as e:
                     why = e
                     continue

@@ -77,6 +77,9 @@ def exposure_factor(image: np.ndarray, own: bool) -> float | None:
     return None
 
 
+WHITE = 3300                 # K, the wrist cameras' fixed white balance: every colour limit in studs.py goes with it
+
+
 class Camera:
     """One RealSense colour stream. frame() always returns an image taken after the call."""
 
@@ -103,6 +106,12 @@ class Camera:
         self._opt, self._own = rs.option, False
         if self._sensor:
             self._sensor.set_option(self._opt.enable_auto_exposure, 1)
+            # Left to itself the white balance turns wood and brown bricks grey within 3 s of opening (measured 2026-12-25; the
+            # build failed twice on it). Two values, because one it already has is ignored.
+            self._sensor.set_option(self._opt.enable_auto_white_balance, 0)
+            for kelvin in (WHITE + 400, WHITE):
+                self._sensor.set_option(self._opt.white_balance, kelvin)
+                self.latest()
         end = time.monotonic() + self.SETTLE
         while time.monotonic() < end:          # the first frames are overexposed, which thins coloured objects
             self.latest()
@@ -147,6 +156,8 @@ class Camera:
         try:
             if getattr(self, "_own", False):
                 self._sensor.set_option(self._opt.enable_auto_exposure, 1)
+            if getattr(self, "_sensor", None):
+                self._sensor.set_option(self._opt.enable_auto_white_balance, 1)
             self._pipe.stop()
         except RuntimeError:
             pass

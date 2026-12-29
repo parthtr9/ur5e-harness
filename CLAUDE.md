@@ -1,7 +1,6 @@
 # Working rules for Claude on the two UR5e arms
 
-These were distilled afterwards from the 23 December 2026 session and the notes Claude kept during it. On the day they
-were not a file; they came from the operator's corrections and from what went wrong.
+Distilled from the sessions of 23 to 28 December 2026. They came from the operator's corrections and from what went wrong.
 
 ## Before anything moves
 
@@ -49,3 +48,11 @@ among the bricks, don't start.
 - Progress is saved after every step. The same command goes on from there.
 - For a new model: write `designs/NAME.yaml`, show the operator the brick list and build order, compare it with the bricks on
   the table, rehearse, then build slowly.
+- **Feel before camera.** Height and force decide whether a brick is on. The camera above a stack can be sure and wrong.
+- **Never pull a brick that resists.** Resistance means it is on. If it is on the wrong studs, ask the operator to take it off.
+- **One try, then a replacement.** Don't grip the same bad brick again or measure an empty place twice. Ask a person last.
+- **Read before a build, write after it:** `scripts/lego.py learned`, then `scripts/lego.py note` with what the operator saw, `--touched` if
+  anybody moved a brick by hand. Say "verified" only if `learned` says so.
+- **Improve between builds, never around the limits.** Put each new fault into the rehearsal, fix the program, rehearse, then ask for a new go. Force
+  limits, speed caps and the collision guard are not something to tune until a run succeeds.
+- The procedure for a whole build is the skill `lego-build`.

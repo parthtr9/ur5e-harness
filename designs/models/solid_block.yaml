@@ -1,0 +1,6 @@
+# Can't be built, on purpose: a solid block, three bricks side by side. The fingers have nowhere to go.
+name: solid block
+bricks:
+  - {at: [0, 0], layer: 0, colour: brown}
+  - {at: [0, 2], layer: 0, colour: brown}
+  - {at: [0, 4], layer: 0, colour: brown}

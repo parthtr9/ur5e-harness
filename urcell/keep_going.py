@@ -5,7 +5,8 @@ crashes the whole Python process, which nothing inside that process can repair. 
   the worker   does the work, writes down every step (urcell.build.Notes), and has a thread that watches the link: when it
                breaks, it stops the arm through the dashboard, a separate connection, and ends the process
   the keeper   shows and logs what the worker says; when the worker broke, crashed or hung, makes sure the arm is stopped
-               and healthy, then starts it again. Ordinary errors, a protective or emergency stop, and Ctrl-C end the run.
+               and healthy, then starts it again. After giving up on a brick (both arms home by themselves) it starts once more: that
+               brick is looked at first and has its tries again. Ordinary errors, a protective or emergency stop, and Ctrl-C end the run.
 """
 
 from __future__ import annotations
@@ -21,8 +22,11 @@ from .config import REPO_ROOT
 
 LOG = REPO_ROOT / "logs" / "build.log"
 WORKER, AGAIN = "URCELL_WORKER", "URCELL_AGAIN"      # environment: this is the worker; it was started again
+ANEW = "URCELL_ANEW"         # and that after giving up on a brick
 BROKE = 75                   # the worker's exit code when the link broke
-FINAL = (0, 1, 2, 130)       # done, an error with an explanation, bad arguments, interrupted
+GAVE_UP = 3                  # a brick wouldn't go on; both arms went home by themselves, nothing is wrong with them
+FINAL = (0, 1, 2, GAVE_UP, 130)       # done, an error with an explanation, bad arguments, that, interrupted
+SECOND = 1                   # so many times it starts afresh by itself after that
 BEAT = "~beat"
 END = "~end "                # and the exit code: the work is over, whatever happens while Python shuts down
 SILENT = 8.0                 # s without a beat: it hangs
@@ -36,6 +40,10 @@ def is_worker() -> bool:
 
 def started_again() -> bool:
     return AGAIN in os.environ
+
+
+def tries_anew() -> bool:
+    return ANEW in os.environ
 
 
 def finish(code: int) -> None:
@@ -111,7 +119,7 @@ def healthy(host: str) -> str | None:
 
 
 def run(command: list[str], hosts: list[str], log: Path = LOG, stop=halt, check=healthy, silent: float = SILENT,
-        starting: float = STARTING, pause: float = 1.0) -> int:
+        starting: float = STARTING, pause: float = 1.0, warn: float = 10.0) -> int:
     log.parent.mkdir(exist_ok=True)
     with log.open("a", encoding="utf-8") as f:
         def say(text: str) -> None:
@@ -121,9 +129,25 @@ def run(command: list[str], hosts: list[str], log: Path = LOG, stop=halt, check=
             f.flush()
         say("=" * 20 + " start")
         env = {**os.environ, WORKER: "1", "PYTHONUNBUFFERED": "1"}
+        second = 0
         for n in range(RESTARTS + 1):
             code = _once(command, env, say, silent, starting)
+            env.pop(ANEW, None)
+            if code == GAVE_UP and second < SECOND:
+                bad = [w for w in (check(h) for h in hosts) if w]
+                if bad:
+                    say(f"not trying again: {bad[0]}")
+                    return 1
+                second += 1
+                say(f"HANDS OFF THE TABLE: both arms are home and well, and start again by themselves in {warn:.0f} s, this once. Ctrl-C stops that")
+                env[AGAIN] = env[ANEW] = "1"               # from the notes, never a new build; with new tries
+                time.sleep(warn)
+                continue
             if code in FINAL:
+                if code == GAVE_UP:
+                    say("it doesn't start again by itself now. Put that brick right by hand and give the same command without --look and --on: "
+                        "it looks at it first")
+                    say("if you moved other bricks too: with --look, and --on with the numbers of those that are on")
                 say({0: "finished", 130: "stopped"}.get(code, "ended with the error above"))
                 return code
             for h in hosts:

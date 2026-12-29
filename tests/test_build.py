@@ -1,6 +1,8 @@
 """The brick-pressing routine against a fake arm that feels studs, and the design rules."""
 import contextlib
+from dataclasses import replace
 import math
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -15,7 +17,8 @@ from urcell.arm import LinkDropped
 from urcell.config import REPO_ROOT
 from urcell.geometry import from_pose, inverse, to_pose, transform
 from urcell.pick import TIP_CLEARANCE, Picker
-from urcell.studs import BRICK, PITCH, STUD, Grid, Loose, coloured_bricks, find_brick_2x4, loose_bricks
+from urcell.vision import VisionError
+from urcell.studs import BRICK, PITCH, STUD, Grid, Loose, Seen, coloured_bricks, find_brick_2x4, loose_bricks
 
 STIFF = 80e3          # N/m
 YAW = math.radians(4)
@@ -33,6 +36,8 @@ class World(FakeArm):
         self.grid = Grid(np.array([0.0, -0.10]), YAW, 100, 0.0002, 1.0)
         self.closed = self.holding = False
         self.placed, self.sunk, self.goal, self.worst, self.log, self.trace = [], 0.0, None, 0.0, [], []
+        self.up, self.stands, self.dropped = 0.0, 0.0, []       # how much higher than thought the held brick sits; pressed onto the table by
+        self.solid, self.low, self.lean, self.edges = False, False, np.zeros(2), 0
 
     name = "left"
 
@@ -59,8 +64,23 @@ class World(FakeArm):
             at = self.cell(np.array([x, y]) + self.error)
             goal = np.round(at * 2) / 2
             off = np.linalg.norm(at - self.target) * PITCH
-            under = z - TIP_CLEARANCE
+            under = z - TIP_CLEARANCE + self.up
+            if np.linalg.norm(self.cell(np.array([x, y])) - self.target) * PITCH > 0.02:                   # not at its place on the plate: the table
+                self.stands = max(0.0, -under)
+                return self.stands * STIFF
             floor = self.level() - b["sunk"]
+            if self.solid:                                # the bricks beside it are in the way: their studs from above, their ends from beside
+                self.lean = np.zeros(2)
+                for o in self.placed:
+                    d, high = at - o["mid"], o["under"] + BRICK + STUD
+                    into = 4 - 0.025 - abs(d[0])
+                    if o["layer"] != self.layer or abs(d[1]) > 1.9 or into <= 0 or under >= high:
+                        self.low = under < high - 0.0005 if into <= 0 or under >= high else self.low
+                        continue
+                    if not self.low:
+                        self.edges += high - under > 0.0004
+                        return (high - under) * STIFF
+                    self.lean = np.array([math.copysign(into * PITCH * 25e3, d[0]), 0.0])
             deep = floor - under
             if deep <= 0:
                 return 0.0
@@ -86,10 +106,12 @@ class World(FakeArm):
         f = self.push_back()
         self.worst = max(self.worst, f)
         side = np.zeros(3)
+        if self.holding and self.solid:
+            side[:2] = np.array([math.cos(YAW) * self.lean[0] - math.sin(YAW) * self.lean[1], math.sin(YAW) * self.lean[0] + math.cos(YAW) * self.lean[1]])
         if self.holding and self.held["sunk"] > 0.0001:                             # the studs push back sideways
             x, y, _ = self.tip()
             off = (self.cell(np.array([x, y]) + self.error) - self.target) * PITCH
-            side[:2] = -25e3 * np.array([math.cos(YAW) * off[0] - math.sin(YAW) * off[1], math.sin(YAW) * off[0] + math.cos(YAW) * off[1]])
+            side[:2] += -25e3 * np.array([math.cos(YAW) * off[0] - math.sin(YAW) * off[1], math.sin(YAW) * off[0] + math.cos(YAW) * off[1]])
         return [*(self.cal.T_base_table[:3, :3] @ side + self.cal.T_base_table[:3, 2] * f + self.cal.T_base_table[:3, :3] @ [0.7, -0.4, -1.5]), 0, 0, 0]
 
     def move_linear(self, pose, v, wait=True):
@@ -119,8 +141,11 @@ class World(FakeArm):
     state = _s
 
     def open(self, **kw):
-        if self.holding:
-            self.placed.append({**self.held, "mid": np.array(self.target), "under": self.level()})
+        x, y, z = self.tip()
+        if self.holding and np.linalg.norm(self.cell(np.array([x, y])) - self.target) * PITCH > 0.02:
+            self.dropped.append(z - TIP_CLEARANCE + self.up)     # its height over the table when let go
+        elif self.holding:
+            self.placed.append({**self.held, "mid": np.array(self.target), "under": self.level(), "layer": self.layer})
         self.closed = self.holding = False
         self.log.append("open")
 
@@ -189,7 +214,7 @@ def test_the_studs_are_found_by_feel_and_the_offset_is_remembered(error):
     assert np.abs(np.diff(steps[:, 1:3], axis=0)).max() < 0.00003                # it glides: no jumps, never lifted off
     sliding = steps[(np.arange(len(steps)) > 40) & (steps[:, 3] > steps[60, 3] - 0.0001)]
     assert sliding[:-20, 0].min() > 2 and steps[:, 0].max() < 30
-    assert place(U.Brick(18, 15)).searched < 1.5
+    assert place(U.Brick(18, 15)).searched < 1.5 + U.GAP / U.SLIDE      # beside the first one: it slides over from GAP away
 
 
 def test_a_reflection_is_looked_at_again_from_the_side():
@@ -204,7 +229,7 @@ def test_a_reflection_is_looked_at_again_from_the_side():
         return see(rough)
     b.see_brick = glare
     assert b.look_at(LOOSE_AT, 0.22).match == 0.8
-    assert np.linalg.norm(looks[1] - looks[0]) == pytest.approx(0.03, abs=1e-4)
+    assert np.linalg.norm(looks[1] - looks[0]) == pytest.approx(0.13, abs=1e-4)      # 65 mm to one side, then to the other
     b.see_brick = lambda rough: (_ for _ in ()).throw(VisionError("that isn't a 2x4 brick"))
     with pytest.raises(VisionError):
         b.look_at(LOOSE_AT, 0.22)
@@ -246,6 +271,113 @@ def test_a_brick_that_is_not_fully_on_is_pressed_again():
     with pytest.raises(U.BuildError, match="isn't fully on"):
         place(U.Brick(22, 15))
     assert len(at) == 3
+
+
+def mending(high, at=(0.0, 0.0), turn=0.0, times=1, colour=None, error=None, felt=None):
+    """A brick goes on, and then its top is `high` off that many times; the camera says it is there, or raises error."""
+    b, w, place = builder()
+    b.mends, notes, looks, ends = 2, [], [], []
+    b.note = lambda state, T: notes.append(state)
+    real, n = b.press_top, []
+
+    def press_top(brick, T, top, both=False):
+        ends.append(both)
+        n.append(1)
+        if len(n) <= times:
+            b.rise()
+            raise U.Astray("made to stand up", high)
+        return real(brick, T, top, both)
+
+    def see_on(brick, want, top):
+        looks.append(brick)
+        if error:
+            raise error
+        return Loose(want + at, YAW + turn, 0.9, colour)
+    def touch(brick):
+        if felt is None:
+            raise U.Missing("nothing there")
+        return felt
+    b.press_top, b.see_on, b.touch, b.fallen = press_top, see_on, touch, lambda brick: None
+    return b, w, place, notes, looks, ends
+
+
+def test_a_brick_that_is_nearly_down_is_pressed_at_both_ends():
+    b, w, place, notes, looks, ends = mending(0.0009)
+    assert abs(place(U.Brick(14, 15)).height_error) < 0.0004
+    assert len(looks) == 2 and ends == [False, True] and notes == ["held", "held", "let go", "astray", None]
+
+
+def test_nothing_is_pressed_where_the_camera_sees_no_brick():
+    b, w, place, notes, looks, ends = mending(0.0017, error=U.Missing("there is no brick there"))
+    with pytest.raises(U.GaveUp, match="no spare 2x4 brick left"):
+        place(U.Brick(14, 15))
+    assert ends == [False] and notes[-1] == "astray" and w.tip()[2] > 0.09
+
+
+def test_a_reflection_is_not_an_empty_place():
+    """Real, 2026-12-25: a lamp made a blue 2x2's whole top white."""
+    b, w, place, notes, looks, ends = mending(0.0017, error=U.Missing("there is no blue brick there"), felt=0.0017)
+    b.fresh = lambda brick: pytest.fail("another one on top of it")
+    with pytest.raises(U.GaveUp, match="something is there"):
+        place(U.Brick(14, 15))
+    assert ends == [False]
+
+
+def test_closed_empty_jaws_hold_nothing():
+    assert not U.Builder.has_brick(G.GripperState(True, G.HOLDING, 37, 0))                        # as read after a press, 2026-12-25
+
+
+def test_a_brick_the_camera_cannot_place_is_left_alone():
+    from urcell.vision import VisionError
+    b, w, place, notes, looks, ends = mending(0.0017, error=VisionError("that isn't a 2x4 brick: 64 x 16 mm"))
+    with pytest.raises(U.GaveUp, match="64 x 16"):
+        place(U.Brick(14, 15))
+    assert ends == [False] and len(looks) > 1                        # it did look from elsewhere too
+
+
+def test_putting_right_ends_and_the_aim_forgets_what_failed():
+    one = PITCH * np.array([math.cos(YAW), math.sin(YAW)])          # a whole stud: anywhere else it can't be on
+    b, w, place, notes, looks, ends = mending(0.0017, at=tuple(one), times=99)
+    b.learned, grips = np.array([0.0003, 0.0]), []
+    real = b.grip
+    b.grip = lambda brick, loose, under=0.0, *_, **kw: real(brick, loose) if not under else grips.append((loose.center, under))
+    with pytest.raises(U.GaveUp, match="That was try 3"):
+        place(U.Brick(14, 15))
+    assert len(grips) == 2 and np.allclose(grips[0][0], b.grid.at(*U.Brick(14, 15).middle) + one) and grips[0][1] == b.plate_z
+    assert np.allclose(b.learned, [0.0003, 0.0]) and ends == [False]
+
+
+def test_a_brick_that_will_not_go_on_is_gripped_afresh():
+    """Crooked in the jaws, so its studs are never found: back to the table with it, look, once more."""
+    b, w, place = builder(error=(0.003, 0.0))
+    b.mends, stock, opened, real = 2, [], [], w.open
+    b.see_on = lambda brick, want, top: Loose(want, YAW, 0.9)
+
+    def opens(**kw):
+        opened.append(w.tip())
+        if w.holding and np.linalg.norm(w.tip()[:2] - LOOSE_AT) < 0.001:       # where it came from
+            assert w.tip()[2] < 0.006
+            w.holding, w.error = False, np.zeros(2)
+        real(**kw)
+    w.open, b.restock = opens, stock.append
+    assert abs(place(U.Brick(14, 15)).height_error) < 0.0004
+    assert len(stock) == 2 and b.tries == {U.Brick(14, 15): 1} and w.worst < U.HARD_LIMIT
+
+
+def test_the_hand_stays_over_what_is_built():
+    from urcell.kinematics import flange_pose
+    b, w, place = builder()
+    place(U.Brick(14, 15))
+    b.built = [U.Brick(14, 15, k) for k in range(8)]
+    q0, base = np.radians([51.8, -60.7, 94.5, -116.9, -55.2, -11.6]), inverse(b.p.cal.T_base_table)
+    tip = (base @ flange_pose(q0) @ np.r_[b.p.cal.tip, 1])[:3]
+    b.grid = Grid(tip[:2] - Grid(np.zeros(2), YAW, 0, 0, 1).at(15.5, 15.5), YAW, 90, 0.0002, 1.0)       # the hand is right over it
+    b.plate_z = tip[2] - 8 * BRICK - 0.020
+    assert b.tower(np.array([q0, q0])) is None
+    b.plate_z += 0.012
+    assert "already built" in b.tower(np.array([q0, q0]))
+    b.built = b.built[:1]
+    assert b.tower(np.array([q0, q0])) is None                       # one layer is no obstacle
 
 
 def test_the_whole_pyramid():
@@ -442,9 +574,10 @@ def test_studs_in_real_pictures(arm, near, tmp_path):
     cv2 = pytest.importorskip("cv2")
     from urcell.calibration import Calibration
     from urcell.studs import find_studs
-    folder = REPO_ROOT / "calibration" / "plate-2026-12-23" / arm
-    if not folder.exists():
+    folders = sorted((REPO_ROOT / "calibration").glob(f"plate-*/{arm}"))       # the newest go with the present camera mount
+    if not folders:
         pytest.skip("the plate pictures aren't here")
+    folder = folders[-1]
     cal = Calibration.load(arm)
     saved = json.loads(U.PLATE_FILE.read_text(encoding="utf-8"))
     then = tmp_path / "plate.json"                        # the height that goes with these pictures, not what a build felt since
@@ -495,15 +628,17 @@ def test_soft_or_stiff_arms_and_weak_or_strong_studs(monkeypatch, stiff, clutch,
 PAINT = {"brown": (70, 95, 160), "blue": (200, 80, 20), "red": (20, 25, 200), "orange": (24, 120, 250), "yellow": (40, 200, 240), "green": (60, 130, 30)}      # BGR
 
 
-def on_wood(bricks):
+def on_wood(bricks, sides=False):
     cv2 = pytest.importorskip("cv2")
     T = transform(np.diag([1.0, -1, -1]), [0.0, 0.0, 0.5])
     im = np.full((720, 1280, 3), (150, 185, 225), np.uint8)
     for (x, y), colour in bricks:
-        c = np.array([[x + i * 0.0159, y + j * 0.0079, BRICK] for i, j in ((1, 1), (1, -1), (-1, -1), (-1, 1))])
+        c = np.array([[x + i * 0.0159, y + j * 0.0079, z] for z in (0.0, BRICK) for i, j in ((1, 1), (1, -1), (-1, -1), (-1, 1))])
         q = (c - T[:3, 3]) @ T[:3, :3]
-        uv = np.column_stack([q[:, 0] / q[:, 2] * OPT.fx + OPT.cx, q[:, 1] / q[:, 2] * OPT.fy + OPT.cy])
-        cv2.fillPoly(im, [np.rint(uv).astype(np.int32)], colour)
+        uv = np.rint(np.column_stack([q[:, 0] / q[:, 2] * OPT.fx + OPT.cx, q[:, 1] / q[:, 2] * OPT.fy + OPT.cy])).astype(np.int32)
+        if sides:                                         # they are a little darker than the top
+            cv2.fillConvexPoly(im, cv2.convexHull(uv), tuple(int(0.8 * k) for k in colour))
+        cv2.fillPoly(im, [uv[4:]], colour)
     return im, T
 
 
@@ -514,9 +649,10 @@ def test_every_colour_is_told_apart():
     assert sorted(s.colour for s in found) == sorted(PAINT)
     assert all(np.linalg.norm(s.xy - at[s.colour]) < 0.004 and abs(s.yaw) < 0.05 for s in found)
     assert [s.colour for s in coloured_bricks(im, OPT, T, {"red"})] == ["red"]
+    im, T = on_wood([(at[c], {**PAINT, "brown": (40, 85, 126), "yellow": (22, 119, 190)}[c]) for c in PAINT], sides=True)      # as the wrist cameras see it
     for c in PAINT:                                       # close up: the right one is found, a wrong colour is not
         got = find_brick_2x4(im, OPT, T, at[c] + 0.002, colour=c)
-        assert np.linalg.norm(got.center - at[c]) < 0.0015 and got.colour == c
+        assert np.linalg.norm(got.center - at[c]) < 0.0025 and got.colour == c     # the drawing leaves out the lens: up to 1.5 mm at its rim
         with pytest.raises(U.VisionError, match="no "):
             find_brick_2x4(im, OPT, T, at[c], colour="green" if c != "green" else "red")
 
@@ -580,3 +716,378 @@ def test_a_square_brick_is_gripped_where_there_is_room():
     assert b.grip_yaws(at + [0, 0.043]) == [math.pi / 2]
     b.seen = [U.Seen(at, "red", 0.0), U.Seen(at + [0, 0.03], "red", 0.0)]
     assert b.grip_yaws(at) == []
+
+
+def test_a_brick_in_a_wall_can_be_taken_off_again():
+    """The open jaws go round it with its neighbours, in line with it, between them; one pushed out of line is in their way."""
+    b, w, _ = builder()
+    b.grid, brick = w.grid, U.Brick(12, 15, 0, 2, 2)
+    b.built = [U.Brick(8, 15), U.Brick(14, 15)]
+    c = b.grid.at(*brick.middle)
+    assert b.grip_yaws(c, YAW, (2, 2), b.standing(brick)) == [YAW]
+    aside = c + 0.006 * np.array([-math.sin(YAW), math.cos(YAW)])
+    assert b.grip_yaws(aside, YAW, (2, 2), b.standing(brick)) == []
+    assert b.grip_yaws(c, YAW, (4, 2), [U.Seen(b.grid.at(12.5, 19.5), None, YAW)]) == []                  # beside it: a finger needs that
+
+
+def test_colours_measured_through_the_wrist_cameras():
+    """Medians and extremes from a real close-up, 2026-12-25: with narrower limits the left arm missed 12 of its 13 bricks."""
+    from urcell.studs import colour_mask
+    cv2 = pytest.importorskip("cv2")
+    seen = {"red": ((17, 30, 148), (61, 68, 152), (34, 47, 155)), "brown": ((40, 85, 126), (41, 88, 123), (27, 76, 116), (40, 83, 123)), "yellow": ((22, 119, 190), (17, 95, 167), (6, 111, 197)),
+            None: ((113, 141, 166), (131, 174, 191), (98, 134, 156), (149, 167, 180), (119, 156, 172), (86, 125, 148))}      # BGR; None: wood
+    for what, colours in seen.items():
+        hsv = cv2.cvtColor(np.array([colours], np.uint8), cv2.COLOR_BGR2HSV)
+        for c in ("red", "brown", "yellow", "blue"):
+            assert (colour_mask(hsv, c) > 0).all() if c == what else not colour_mask(hsv, c).any(), (what, c)
+
+
+def test_brown_is_told_from_dark_and_bright_wood():
+    """The right arm took dark wood for brown, 2026-12-25: a brick is judged against the wood beside it, however bright the picture."""
+    from urcell.studs import on_wood_mask
+    cv2 = pytest.importorskip("cv2")
+    for light in (0.55, 0.8, 1.0, 1.25):
+        flat = np.empty((257, 257, 3), np.float32)
+        flat[:] = np.array([100, 132, 156]) * light
+        flat[60:200, :60] *= 0.8                              # a darker board in the table
+        flat[96:160, 65:192] = np.array([40, 85, 126]) * light
+        on = on_wood_mask(np.clip(flat, 0, 255).astype(np.uint8), "brown") > 0
+        assert on[100:156, 70:187].mean() > 0.98 and on[:85].mean() < 0.01 and on[172:].mean() < 0.01 and on[64:196, :55].mean() < 0.01, light
+
+
+@pytest.mark.parametrize("beside, there", [(18, 14), (10, 14)])                   # the new one goes after, or before, the one already on
+@pytest.mark.parametrize("error", [(0.0, 0.0), (0.0011, 0.0004), (-0.0011, 0.0004), (0.0008, -0.0009), (-0.0008, -0.0009)])
+def test_a_brick_goes_down_beside_another_without_landing_on_it(beside, there, error):
+    """Real bricks are solid, 0.2 mm apart, and the aim is up to 1.1 mm off: brick 7 of the house met the edge of brick 6, 2026-12-25."""
+    b, w, place = builder(error=error)
+    place(U.Brick(there, 15))
+    w.solid, b.learned = True, np.zeros(2)                # as if nothing had been learned from the first one
+    r = place(U.Brick(beside, 15))
+    assert w.placed[1]["sunk"] == pytest.approx(STUD, abs=1e-5) and abs(r.height_error) < 0.0004
+    assert w.edges == 0 and w.worst < U.HARD_LIMIT and np.linalg.norm(r.found) < 0.002
+
+
+def test_an_edge_in_the_way_is_no_reason_to_give_up():
+    b, w, place = builder(error=(-0.0024, 0.0))           # more than the gap allows for
+    b.away, said = np.zeros(2), []
+    b.p.log = said.append
+    from urcell.pick import PickError
+    b.grid, b.built, b.plate_z = w.grid, [U.Brick(14, 15)], w.top
+    b.away = b.away_from(U.Brick(18, 15))
+    assert b.away @ np.array([math.cos(YAW), math.sin(YAW)]) == pytest.approx(1.0)
+    downs, feel = [], b.feel
+
+    def bumps(T, expect, **kw):
+        downs.append(T[:3, 3].copy())
+        if len(downs) < 3:
+            raise PickError("touched something on the way down (16 N); stopped and backed off")
+        raise RuntimeError("far enough")
+    b.feel = bumps
+    with pytest.raises(RuntimeError, match="far enough"):
+        b.search(w.T.copy(), 0.0)
+    steps = [np.linalg.norm(q - p) for p, q in zip(downs, downs[1:])]
+    assert steps == pytest.approx([0.0015, 0.0015], abs=1e-6) and sum("coming down" in s for s in said) == 2
+    b.feel = lambda T, expect, **kw: (_ for _ in ()).throw(PickError("touched something on the way down (16 N); stopped and backed off"))
+    with pytest.raises(U.InHand):                         # then it goes back to the table and is gripped again
+        b.search(w.T.copy(), 0.0)
+
+
+def test_a_held_brick_can_go_back_to_where_it_came_from_after_a_restart():
+    """The notes still list it at its old place, so that seemed taken, by itself: brick 7 of the house, 2026-12-25."""
+    b, w, place = builder()
+    place(U.Brick(14, 15))
+    lay = replace(b.loose, colour="brown")
+    b.mends, b.seen, b.source, b.T_held = 2, [Seen(lay.center, "brown", lay.yaw, (4, 2))], lay, w.T.copy()
+    with pytest.raises(U.BuildError):                     # as long as it counts as lying there, and nowhere near is on the table
+        b.p.on_table = lambda xy: False
+        b.set_down(U.Brick(18, 15))
+    del b.p.on_table
+    w.holding, w.held, b.put = True, dict(sunk=0.0), lambda brick, T: "put"
+    assert b.go_on(U.Brick(18, 15), ("held", w.T.copy()), lay) == "put" and b.seen == []
+
+
+@pytest.mark.parametrize("up", [0.0, 0.004, 0.011, -0.002])
+def test_a_brick_is_only_let_go_once_it_stands_on_the_table(up):
+    """Let go a few mm up, brick 16 of the house tipped onto its side, 2026-12-25. Pressing can push a brick up in the fingers."""
+    b, w, place = builder()
+    place(U.Brick(14, 15))
+    T = b.shifted(w.T, *(LOOSE_AT - w.tip()[:2]), TIP_CLEARANCE + 0.001 - w.tip()[2])
+    w.T, w.holding, w.held, w.up = b.shifted(T, z=0.02), True, dict(sunk=0.0), up
+    b.land(T)
+    assert w.stands > 0 and w.worst < U.HARD_LIMIT
+    w.open()
+    assert -0.001 < w.dropped[-1] <= 0.0
+    w.T, w.holding, w.up = b.shifted(T, z=0.02), True, 0.05                              # nothing there to stand on: it isn't let go
+    with pytest.raises(U.BuildError, match="wasn't felt|fell out"):
+        b.land(T)
+    assert w.holding and len(w.dropped) == 1
+
+
+def test_a_brick_a_little_too_low_is_on():
+    """It can't go on too far. Brick 18 of the house was taken off again for being 0.8 mm too low, 2026-12-25."""
+    assert U.is_down(-0.0008) and U.is_down(-0.0025) and U.is_down(0.0006)
+    assert not U.is_down(0.0010) and not U.is_down(-0.0096)          # standing up; not there at all
+
+
+@pytest.mark.parametrize("hold, comes", [(4.0, True), (25.0, False)])
+def test_a_brick_that_holds_on_is_not_pulled_off(hold, comes):
+    """Four blue ones came out of the model in one piece, 2026-12-25."""
+    b, w, place = builder()
+    place(U.Brick(14, 15))
+    T = w.T.copy()
+    w.holding, w.held, pulled = True, dict(sunk=0.0), []
+
+    def push_back():                                      # it pulls at the hand, more the farther up, until it comes off
+        up = w.tip()[2] - (inverse(b.p.cal.T_base_table) @ T @ np.r_[b.p.cal.tip, 1])[2]
+        f = min(hold, up * 20e3) if w.holding and 0 < up < 0.0025 else 0.0
+        pulled.append(f)
+        return -f
+    w.push_back, real = push_back, w.open
+    opened = []
+    w.open = lambda **kw: (opened.append(1), setattr(w, "holding", False), setattr(w, "closed", False))
+    if comes:
+        b.lift_off(T, b.shifted(T, z=0.1))
+        assert w.holding and not opened
+    else:
+        with pytest.raises(U.Firm):
+            b.lift_off(T, b.shifted(T, z=0.1))
+        assert opened and max(pulled) < 16                # let go long before it could come off
+
+
+@pytest.mark.parametrize("beside, fell", [(0.003, False), (0.010, False), (0.021, True)])
+def test_a_brick_far_beside_a_wall_lies_below_it(beside, fell):
+    b, w, place = builder()
+    b.grid, b.built, b.mends, asked = w.grid, [U.Brick(14, 15, k) for k in range(3)], 2, []
+    across = np.array([-math.sin(YAW), math.cos(YAW)])
+    brick = U.Brick(14, 15, 3)
+    at = Loose(w.grid.at(*brick.middle) + beside * across, YAW + 1.5, 0.9)
+    assert b.can_lie_there(brick, at) != fell
+    b.see_on, b.lost, b.grip = lambda *a: at, lambda brick, **kw: asked.append("lost") or np.eye(4), lambda *a, **kw: asked.append("gripped up there") or np.eye(4)
+    b.touch = lambda brick: None
+    b.take_up(brick)
+    assert asked == (["lost"] if fell else ["gripped up there"])
+
+
+@pytest.mark.parametrize("felt, says", [(None, U.Missing), (0.0, VisionError)])
+def test_seeing_only_its_neighbours_means_it_is_not_there(felt, says):
+    """A dropped brick was taken for the brick of its colour beside its place, and given up (rehearsal, 2026-12-25)."""
+    b, w, place = builder()
+    b.grid, b.built = w.grid, [U.Brick(14, 15, 0, colour="brown"), U.Brick(18, 15, 0, colour="brown"), U.Brick(18, 15, 1, colour="brown")]
+    beside = Loose(w.grid.at(*U.Brick(18, 15).middle), YAW, 0.9, "brown", (4, 2))
+    b.see_on = lambda *a: beside
+
+    def touch(brick):
+        if felt is None:
+            raise U.Missing("nothing there")
+        return felt
+    b.touch = touch
+    with pytest.raises(says) as e:
+        b.find_on(U.Brick(14, 15, 1, colour="brown"))
+    assert isinstance(e.value, U.Missing) == (felt is None)
+
+
+def test_a_brick_that_resists_is_never_pulled_harder():
+    """The user's rule, 2026-12-28, after three brown bricks came out in one column."""
+    assert U.PULL <= 6.0 and not hasattr(U, "PULL_WRONG")
+
+
+def test_an_aim_that_finds_no_studs_is_forgotten():
+    """Learned on straight bricks, the correction is turned with the hand for one lying across: it doubled the error (rehearsal)."""
+    b, w, place = builder()
+    b.mends, seen = 2, []
+    b.learned = np.array([0.001, 0.001])
+    b.afresh = lambda brick: seen.append(b.learned.copy()) or (lambda: "on")
+    tries = iter([U.InHand("the studs weren't found within 2.8 mm of the aim")])
+
+    def step():
+        for e in tries:
+            raise e
+    assert b.finish(U.Brick(14, 15), step) == "on" and not seen[0].any()
+
+
+@pytest.mark.parametrize("sure", [True, False])
+def test_one_that_resists_stays_and_if_it_is_wrong_a_person_is_asked(sure):
+    b, w, place = builder()
+    b.grid, b.built, pulls = w.grid, [U.Brick(14, 15, 0)], []
+    brick = U.Brick(14, 15, 1)
+    at = Loose(w.grid.at(*brick.middle) + np.array([0.006, 0.0]), YAW, 0.9)
+
+    def look(brick, *a, **kw):
+        b.sure = sure
+        return at
+
+    def grip(*a, **kw):
+        pulls.append(1)
+        raise U.Firm("it holds on")
+    b.look_on, b.grip, b.touch = look, grip, lambda brick: None
+    b.ready = lambda *a, **kw: np.eye(4)
+    b.rise = lambda *a, **kw: None
+    if sure:
+        with pytest.raises(U.GaveUp, match=U.ASK):
+            b.take_up(brick)
+    else:
+        assert callable(b.take_up(brick))              # it stays, and is pressed
+    assert pulls == [1]
+
+
+@pytest.mark.parametrize("error", [(0.0, 0.0), (0.0009, -0.0005)])
+def test_one_caught_away_from_its_neighbour_is_slid_over_before_it_is_pressed(error):
+    """Brick 22 went 1.7 mm in at the first touch, 1.6 mm from its place, and pressing never got it on (2026-12-28)."""
+    b, w, place = builder(error=error)
+    place(U.Brick(14, 15))
+    said, real, calls = [], b.feel, []
+    b.p.log = said.append
+
+    def caught(T, expect, **kw):
+        first, zero = real(T, expect, **kw)
+        if "slack" not in kw or calls:
+            return first, zero
+        calls.append(1)
+        return expect - 0.0017, zero
+    b.feel = caught
+    r = place(U.Brick(18, 15))
+    assert calls and any("sliding it over first" in s for s in said)
+    assert abs(r.height_error) < 0.0004 and np.linalg.norm(r.found) < 0.0005 and w.worst < U.HARD_LIMIT
+    assert w.placed[-1]["sunk"] == pytest.approx(STUD, abs=1e-5)
+
+
+@pytest.mark.parametrize("last, presses, on", [(0.0, 6, True), (0.0011, 6, False), (0.0015, 3, False)])
+def test_one_end_still_up_is_pressed_at_both_ends_at_once(last, presses, on):
+    """16, 21, 27 and 29 of the house stopped 1.0 to 1.1 mm up; both ends brought 21 down (2026-12-28). At 1.5 the studs don't have it."""
+    from types import SimpleNamespace
+    b, w, place = builder()
+    place(U.Brick(14, 15))
+    b.mends, n = 3, []
+    b.neighbour = lambda brick: 1
+    b.go = b.rise = lambda *a, **kw: None
+
+    def press(want):
+        n.append(1)
+        return want + (0.0015 if last == 0.0015 else last if len(n) > 5 else 0.0011)
+    b.press = press
+    b.p.gripper = SimpleNamespace(begin=lambda *a: None, move=lambda *a, **kw: None)
+    T = b.over(U.Brick(18, 15), b.plate_z + U.TIP_CLEARANCE)[0]
+    if on:
+        assert abs(b.press_top(U.Brick(18, 15), T, b.plate_z)[0]) < 1e-6
+    else:
+        with pytest.raises(U.Astray):
+            b.press_top(U.Brick(18, 15), T, b.plate_z)
+    assert len(n) == presses                             # never without end: the first version pressed for ever
+
+
+@pytest.mark.parametrize("errors, up", [([0.0006, 0.0005, 0.0006], 0.0006), ([0.0006, 0.0, 0.0006], 0.0), ([0.0005, 0.0005], 0.0),
+                                        ([-0.0006, -0.0005, -0.0006], 0.0), ([0.0005] * 9, 0.0005)])
+def test_the_plate_felt_too_low_is_noticed_from_the_bricks(errors, up):
+    b, w, place = builder()
+    z = b.plate_z
+    for e in errors:
+        b.level(e)
+    assert b.plate_z - z == pytest.approx(up, abs=1e-9)
+
+
+@pytest.mark.parametrize("d, wrong", [((-0.010, 0.0015), False), ((0.008, 0.0), True), ((0.0, -0.0085), True), ((0.0005, 0.0), False)])
+def test_a_brick_that_is_down_can_only_be_whole_studs_off(d, wrong):
+    """Brick 13, 2026-12-28: right, but seen 10.0 mm along and 1.5 across, and taken off again and again."""
+    b, w, place = builder()
+    brick = U.Brick(14, 15)
+    b.grid, b.built = w.grid, []
+    c, s = math.cos(YAW), math.sin(YAW)
+    at = Loose(w.grid.at(*brick.middle) + np.array([[c, -s], [s, c]]) @ d, YAW, 0.9)
+    b.look_on, b.sure = lambda *a, **kw: at, True
+    if wrong:
+        with pytest.raises(U.Astray):
+            b.check(brick)
+    else:
+        b.check(brick)
+    b.touch, b.rise, b.can_lie_there = lambda brick: 0.0001, lambda *a: None, lambda *a: True
+    b.grip = lambda *a, **kw: (_ for _ in ()).throw(U.GaveUp("pulled"))
+    if wrong:
+        with pytest.raises(U.GaveUp):
+            b.take_up(brick)
+    else:
+        assert b.take_up(brick)().height_error == pytest.approx(0.0001)
+
+
+def fell_over(spares=1, layer=5):
+    """A brick lies on its side on the plate, 40 mm beside the wall."""
+    b, w, place = builder()
+    b.grid, b.mends, did = w.grid, 2, []
+    b.built = [U.Brick(14, 15, k) for k in range(layer)]
+    b.lines = []
+    b.p.log = b.lines.append
+    brick = U.Brick(14, 15, layer)
+    at = Loose(w.grid.at(17.5, 21.0), YAW + 0.5, 0.9)
+    b.find_on = lambda x: did.append("felt") or (_ for _ in ()).throw(U.Missing("nothing there"))
+    b.fallen = lambda x: did.append("looked") or at
+    b.grip = lambda *a, **kw: did.append("gripped") and None
+    b.hunt = lambda: did.append("hunted") or []
+    b.sweep = lambda x: did.append("swept")
+    b.spares = [Seen(LOOSE_AT, None, YAW, (4, 2))] * spares
+    b.fresh = lambda x: did.append("another") or np.eye(4) if b.spares else (_ for _ in ()).throw(U.BuildError("there is no spare 2x4 brick left"))
+    return b, brick, at, did
+
+
+def test_one_try_at_a_brick_on_its_side_then_another():
+    """2026-12-28: it was gripped at three times, its empty place felt each time, and then a person was asked."""
+    b, brick, at, did = fell_over()
+    b.take_up(brick)
+    assert did == ["felt", "looked", "gripped", "another"]
+    assert np.linalg.norm(b.grid.at(*b.strays[0]) - at.center) < 1e-3
+    did.clear()
+    b.take_up(brick)                                                 # and if that one goes wrong too, nothing is measured again
+    assert did == ["another"]
+
+
+def test_without_a_spare_it_looks_on_the_table_and_then_asks():
+    b, brick, at, did = fell_over(spares=0)
+    with pytest.raises(U.GaveUp, match=U.ASK + ".*no spare"):
+        b.take_up(brick)
+    assert did == ["felt", "looked", "gripped", "hunted"]
+
+
+def test_a_stray_in_the_way_of_a_low_brick_is_for_a_person():
+    b, brick, at, did = fell_over(layer=1)
+    with pytest.raises(U.GaveUp, match=U.ASK + ".*in the way"):
+        b.take_up(brick)
+
+
+def test_a_stray_is_not_found_twice():
+    b, brick, at, did = fell_over()
+    del b.fallen
+    b.strays = [[17.5, 21.0]]
+    b.views = lambda *a: []
+    b.see_strays = lambda *a: ([at.center + 0.004], 1.0)
+    b._picture = lambda: None
+    b.reachable, b.p.joint_move, b.p.ws = lambda w: True, lambda *a: None, None
+    b.look_on = lambda *a, **kw: pytest.fail("looked at it again")
+    assert b.fallen(brick) is None
+
+
+@pytest.mark.parametrize("position, says", [(464, "on its side"), (20, "nothing in the jaws")])
+def test_the_jaws_tell_a_brick_on_its_side(position, says):
+    b, w, place = builder()
+    b.grid, lines = w.grid, []
+    b.p.log = lines.append
+    b.p.gripper = SimpleNamespace(open=lambda **k: None, move=lambda *a, **k: None, state=lambda: jaws_at(position), grasp=lambda **k: jaws_at(position))
+    b.go, b.note = lambda *a, **k: None, lambda *a: None
+    b.p.joint_move = lambda ways, what: ways[0]
+    T = np.eye(4)
+    b.plans = lambda *a, **k: [SimpleNamespace(grip=T, place=T, beside=(0, 0))]
+    assert b.grip(U.Brick(14, 15, 0), Loose(LOOSE_AT, YAW, 0.9)) is None
+    assert says in lines[0]
+
+
+def jaws_at(position):
+    return SimpleNamespace(holding=True, position=position)
+
+
+def test_without_a_spare_one_meant_for_later_is_taken():
+    """2026-12-28: brick 28's red one lay there while a person was asked for one for brick 26."""
+    b, brick, at, did = fell_over(spares=0)
+    later = Loose(LOOSE_AT, YAW, 0.9)
+    b.meant_for_later = lambda x: [later]
+    b.look_at = lambda xy: did.append("looked at the later one") or later
+    b.plans, b.restock = lambda *a, **k: [1], lambda x: did.append("noted")
+    b.grip = lambda x, which, *a, **kw: did.append("gripped") or (np.eye(4) if which is later else None)
+    b.take_up(brick)
+    assert did == ["felt", "looked", "gripped", "looked at the later one", "noted", "gripped"]

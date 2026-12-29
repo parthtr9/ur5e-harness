@@ -228,3 +228,19 @@ def test_losing_sight_of_the_waiting_arm_stops_the_moving_one(scene):
     guard.watch()                                              # back again
     link[0] = False
     guard.check_paths({"left": C.line(HOME["left"], START["left"])})        # before a move it just looks twice
+
+
+def test_an_arm_never_folds_onto_itself():
+    """The left arm pressed on itself in this pose on 2026-12-25, with 69 mm to spare on the map: the old rule asked for 15."""
+    from urcell import collision as C
+    from urcell.config import load_config
+    scene = C.Scene.load(load_config())
+    if scene is None:
+        pytest.skip("this cell isn't calibrated")
+    hit, before = np.radians([-13.72, -129.77, 161.12, -140.29, -62.56, 37.23]), np.radians([3.31, -129.02, 157.74, -119.44, -53.68, 2.41])
+    out = np.radians([-3.5, -90, 0, -90, 0, 90])
+    alone = scene.alone("left")
+    assert alone(hit) and alone(before) and C.folds(np.array([out, hit])) and not C.folds(np.array([hit, out]))
+
+    near = scene.trouble({"left": np.array([out, hit])}, C.PLAN_GAP)
+    assert near and "its own" in near.what and scene.trouble({"left": C.line(hit, out)}, C.PLAN_GAP) is None

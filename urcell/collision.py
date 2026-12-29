@@ -43,6 +43,9 @@ STOP_GAP = 0.03          # m, closest the arms may come to anything, braking inc
 LATENCY = 0.04           # s between reading the arms and the brakes acting
 BRAKE = 2.0              # rad/s^2, how hard a stop brakes a joint (stopJ)
 OWN_GAP = 0.3            # an arm's tool may come this fraction of the gap to its own links
+OWN_BODY = 2.6           # and this much of it (13 cm when planning) to its own base, shoulder and upper arm: cables hang there, and the
+                         # left arm pressed on itself with 69 mm to spare on this map (protective stop C157A2, 2026-12-25)
+FOLD = np.radians(150)   # and the elbow is never bent farther than this; it was at 161 deg then
 STEP = np.radians(3.0)   # joint spacing of the positions checked along a path
 SCENE = Path(__file__).resolve().parent.parent / "calibration" / "scene.json"
 
@@ -188,13 +191,19 @@ class Scene:
         i, k = np.unravel_index(int(np.argmin(g)), g.shape)
         return Near(float(g[i, k]), label[k])
 
+    @staticmethod
+    def needs(label: Sequence[str], own: np.ndarray, gap: float) -> np.ndarray:
+        """How far apart every pair has to stay."""
+        body = np.array([o and s.endswith(("its own base", "its own shoulder", "its own upper arm")) for s, o in zip(label, own)], bool)
+        return np.where(body, OWN_BODY * gap, np.where(own, OWN_GAP * gap, gap))
+
     def trouble(self, paths: Mapping[str, np.ndarray], gap: float, every: bool = False, slack: float = 0.002) -> Near | None:
         """The worst pair that ends up closer than gap, or None. The first position is where the arms are now: a pair
         already inside the gap may stay or open up (that is how an arm gets out), but not close further."""
         g, label, own = self.gaps(paths, every)
         if not np.isfinite(g).all():
             return Near(float("nan"), "unknown")      # unknown counts as unsafe
-        need = np.where(own, OWN_GAP * gap, gap)
+        need = self.needs(label, own, gap)
         if self.touching:
             need = np.where([frozenset(s.split(" and ", 1)) in self.touching for s in label], -np.inf, need)
         low = g.min(0)
@@ -209,11 +218,13 @@ class Scene:
         rules and a little stricter, or None. A path may lead out of a spot that is too close, as with the guard."""
         def check(path: np.ndarray) -> str | None:
             path = np.atleast_2d(path)
+            if folds(path):
+                return f"{name}'s elbow bent past {np.degrees(FOLD):.0f} deg"
             if len(path) > 1 and np.abs(path - path[0]).max() > 1e-9:
                 near = self.trouble({name: path}, gap)
             else:
                 g, label, own = self.gaps({name: path[:1]})
-                short = g[0] - np.where(own, OWN_GAP * gap, gap)
+                short = g[0] - self.needs(label, own, gap)
                 k = int(np.argmin(short))
                 near = Near(float(g[0, k]), label[k]) if short[k] < 0 else None
             return None if near is None else str(near)
@@ -258,6 +269,12 @@ class Scene:
         obstacles = [(o["name"], np.asarray(o["ends"], float) @ C[:3, :3].T + C[:3, 3], float(o["radius"]))
                      for o in d["obstacles"]]
         return Scene(bases, tools, obstacles)
+
+
+def folds(path: np.ndarray) -> bool:
+    """Does the elbow end up bent past FOLD, and more than at the start? Out of a fold is always allowed."""
+    bend = np.abs(path[:, 2])
+    return bool(bend.max() > FOLD and (len(path) == 1 or bend.max() > bend[0] + 0.002))
 
 
 def line(q0, q1) -> np.ndarray:
@@ -353,6 +370,9 @@ class Guard:
         except LinkDropped:                             # nothing is moving yet: just look again
             state = self.state()
         now = {n: q for n, (q, _) in state.items()}
+        for n, path in paths.items():
+            if folds(np.atleast_2d(path)):
+                raise LimitError(f"refused: this move would bend {n}'s elbow past {np.degrees(FOLD):.0f} deg, where the arm presses on itself")
         near = self.scene.trouble({**now, **paths}, self.plan_gap, every=True)
         if near:
             raise LimitError(f"refused: this move would bring {near} (needs {self.plan_gap * 1000:.0f} mm)")

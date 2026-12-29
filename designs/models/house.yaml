@@ -1,0 +1,27 @@
+# A small open house: four walls, 8 by 8 studs and three layers high, turned bricks at the sides, a yellow gable front and
+# back, and blue corners. No roof: a 2x4 can't reach across, and a brick held at one end tips.
+name: small house
+bricks:
+  - {at: [0, 0], layer: 0, size: [4, 2], colour: brown}
+  - {at: [4, 0], layer: 0, size: [4, 2], colour: brown}
+  - {at: [0, 6], layer: 0, size: [4, 2], colour: brown}
+  - {at: [4, 6], layer: 0, size: [4, 2], colour: brown}
+  - {at: [0, 2], layer: 0, size: [2, 4], colour: brown}
+  - {at: [6, 2], layer: 0, size: [2, 4], colour: brown}
+  - {at: [2, 0], layer: 1, size: [4, 2], colour: red}
+  - {at: [2, 6], layer: 1, size: [4, 2], colour: red}
+  - {at: [0, 0], layer: 1, size: [2, 4], colour: red}
+  - {at: [0, 4], layer: 1, size: [2, 4], colour: red}
+  - {at: [6, 0], layer: 1, size: [2, 4], colour: red}
+  - {at: [6, 4], layer: 1, size: [2, 4], colour: red}
+  - {at: [0, 0], layer: 2, size: [4, 2], colour: brown}
+  - {at: [4, 0], layer: 2, size: [4, 2], colour: brown}
+  - {at: [0, 6], layer: 2, size: [4, 2], colour: brown}
+  - {at: [4, 6], layer: 2, size: [4, 2], colour: brown}
+  - {at: [0, 2], layer: 2, size: [2, 4], colour: brown}
+  - {at: [6, 2], layer: 2, size: [2, 4], colour: brown}
+  - {at: [2, 0], layer: 3, size: [4, 2], colour: yellow}
+  - {at: [2, 6], layer: 3, size: [4, 2], colour: yellow}
+  - {at: [0, 0], layer: 3, size: [2, 2], colour: blue}
+  - {at: [6, 6], layer: 3, size: [2, 2], colour: blue}
+  - {at: [3, 0], layer: 4, size: [2, 2], colour: blue, or: [red]}
