@@ -33,7 +33,7 @@ from typing import TYPE_CHECKING, Mapping
 
 import numpy as np
 
-from .kinematics import A as LINK_A, ALPHA, D as LINK_D
+from .kinematics import chains
 
 if TYPE_CHECKING:
     from .config import Config
@@ -66,31 +66,14 @@ class Tool:
     held: np.ndarray | None = None  # the two ends (2, 3) of what the jaws hold
 
 
-def _frames(q: np.ndarray) -> np.ndarray:
-    """(B, 7, 4, 4): the base and every joint's frame for a batch of configurations."""
-    q = np.atleast_2d(np.asarray(q, float))
-    out = np.empty((len(q), 7, 4, 4))
-    out[:, 0] = np.eye(4)
-    for i in range(6):
-        c, s, ca, sa = np.cos(q[:, i]), np.sin(q[:, i]), np.cos(ALPHA[i]), np.sin(ALPHA[i])
-        M = np.zeros((len(q), 4, 4))
-        M[:, 0] = np.stack([c, -s * ca, s * sa, LINK_A[i] * c], 1)
-        M[:, 1] = np.stack([s, c * ca, -c * sa, LINK_A[i] * s], 1)
-        M[:, 2, 1:] = sa, ca, LINK_D[i]
-        M[:, 3, 3] = 1
-        out[:, i + 1] = out[:, i] @ M
-    return out
-
-
 def capsules(q: np.ndarray, tool: Tool, T_bench_base: np.ndarray) -> np.ndarray:
     """(B, 12, 2, 3): the two ends of every part, in the bench frame."""
-    F = _frames(q)
-    p = F[:, 1:, :3, 3]
-    z = F[:, 1, :3, 2]                                      # the shoulder's, elbow's and wrist 1's axis
+    o, axes, R = chains(q)
+    p, z = o[:, 1:], axes[:, 1]                             # z: the shoulder's, elbow's and wrist 1's axis
     unit = lambda v: v / np.linalg.norm(v, axis=1, keepdims=True)
     e, up, zero = 0.04, np.array([0, 0, 0.2]), np.zeros_like(z)
     w1, a4, a5 = p[:, 2] + 0.007 * z, unit(p[:, 4] - p[:, 3]), unit(p[:, 5] - p[:, 4])
-    on = lambda v: F[:, 6, :3, 3] + F[:, 6, :3, :3] @ np.asarray(v, float)
+    on = lambda v: o[:, 6] + R @ np.asarray(v, float)
     t, tip = tool, np.array([0, 0, tool.tip])
     ends = [(zero, zero + up), (p[:, 0] - e * z, p[:, 0] + (0.138 + e) * z),
             (p[:, 0] + 0.138 * z, p[:, 1] + 0.138 * z), (p[:, 1] + (0.138 + e) * z, p[:, 1] + (0.007 - e) * z),
@@ -140,6 +123,11 @@ class Scene:
 
     def parts(self, name: str, q) -> np.ndarray:
         return capsules(q, self.tools[name], self.bases[name])
+
+    def now(self) -> "Scene":
+        """The same scene with what the hands hold at this moment. Each arm's own thread changes that when it grips or lets go, and one
+        question must not be answered half with the brick and half without it (rehearsal, 2026-12-29: the watch broke on it)."""
+        return Scene(self.bases, {n: Tool(t.tip, t.camera, t.held) for n, t in self.tools.items()}, self.obstacles, self.touching, self._cache)
 
     def _pairs(self, names: tuple) -> tuple:
         """Everything that could touch: part numbers, thicknesses, labels, and whether it's an arm's own tool against itself.
@@ -200,10 +188,13 @@ class Scene:
     def trouble(self, paths: Mapping[str, np.ndarray], gap: float, every: bool = False, slack: float = 0.002) -> Near | None:
         """The worst pair that ends up closer than gap, or None. The first position is where the arms are now: a pair
         already inside the gap may stay or open up (that is how an arm gets out), but not close further."""
+        self = self.now()
+        if every and len(paths) == 2 and all(n in self.bases for n in paths):
+            return self._trouble_every(paths, gap, slack)
         g, label, own = self.gaps(paths, every)
         if not np.isfinite(g).all():
             return Near(float("nan"), "unknown")      # unknown counts as unsafe
-        need = self.needs(label, own, gap)
+        need = self._need(tuple(n for n in self.bases if n in paths), gap)
         if self.touching:
             need = np.where([frozenset(s.split(" and ", 1)) in self.touching for s in label], -np.inf, need)
         low = g.min(0)
@@ -212,6 +203,90 @@ class Scene:
             return None
         k = int(np.argmin(np.where(bad, low - need, np.inf)))
         return Near(float(low[k]), label[k])
+
+    def _need(self, names: tuple, gap: float) -> np.ndarray:
+        """needs() for these arms, worked out once."""
+        key = (names, tuple(self.tools[n].held is not None for n in names), gap)
+        if key not in self._cache:
+            _, _, _, label, own = self._pairs(names)
+            self._cache[key] = self.needs(label, own, gap)
+        return self._cache[key]
+
+    def _split(self, names: tuple) -> tuple:
+        """The pairs of two arms sorted: per arm (which pairs, part, the other part or obstacle), and those between the arms."""
+        key = (names, tuple(self.tools[n].held is not None for n in names), "split")
+        if key not in self._cache:
+            first, second, _, _, _ = self._pairs(names)
+            k, out = len(PARTS), []
+            for a in (0, 1):
+                w = np.flatnonzero((first // k == a) & ((second // k == a) | (second >= 2 * k)))
+                there = np.where(second[w] >= 2 * k, second[w] - k, second[w] - a * k)          # obstacles come right after this arm's parts
+                out.append((w, first[w] - a * k, there))
+            w = np.flatnonzero((first < k) & (second >= k) & (second < 2 * k))
+            self._cache[key] = (*out, (w, first[w], second[w] - k))
+        return self._cache[key]
+
+    def _alone_and_across(self, paths: Mapping[str, np.ndarray]):
+        """For every combination of two arms' positions, without working each of them out: (names, what each arm's own pairs and those
+        with obstacles come to, (N, pairs) each; for the pairs between the arms: parts of both, and at least how far apart they are)."""
+        names = tuple(n for n in self.bases if n in paths)
+        still = np.array([e for _, e, _ in self.obstacles]).reshape(-1, 2, 3)
+        parts, split, r = [self.parts(n, paths[n]) for n in names], self._split(names), self._pairs(names)[2]
+        single = []
+        for c, (w, i, j) in zip(parts, split):
+            c = np.concatenate([c, np.broadcast_to(still, (len(c), *still.shape))], 1)
+            single.append((w, segment_distance(c[:, i], c[:, j]) - r[w]))
+        w, i, j = split[2]
+        ball = [(c.mean(2), np.linalg.norm(c[:, :, 1] - c[:, :, 0], axis=2) / 2) for c in parts]          # around every part
+        (ma, ha), (mb, hb) = ball
+        d = np.zeros((len(ma), len(mb), len(w)))
+        for x in range(3):
+            d += (ma[:, None, i, x] - mb[None, :, j, x]) ** 2
+        least = np.sqrt(d) - ha[:, None, i] - hb[None, :, j] - r[w]
+        return names, parts, single, (w, i, j, r[w], least)
+
+    @staticmethod
+    def _exact(parts, across, which: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """(pair, gap) of those combinations between the arms."""
+        _, i, j, r, _ = across
+        a, b, k = np.nonzero(which)
+        return k, segment_distance(parts[0][a, i[k]], parts[1][b, j[k]]) - r[k]
+
+    def _trouble_every(self, paths: Mapping[str, np.ndarray], gap: float, slack: float) -> Near | None:
+        """trouble() for every combination of two arms' positions, the same answer. Only pairs of parts that can be nearer than they may be
+        are worked out: two arms' 40 positions each make 300,000, and an arm that waits asks 20 times a second."""
+        paths = {n: np.atleast_2d(np.asarray(q, float)) for n, q in paths.items()}
+        if not all(np.isfinite(q).all() for q in paths.values()):
+            return Near(float("nan"), "unknown")          # unknown counts as unsafe
+        names, parts, single, across = self._alone_and_across(paths)
+        label, need = self._pairs(names)[3], self._need(names, gap)
+        if self.touching:
+            need = np.where([frozenset(s.split(" and ", 1)) in self.touching for s in label], -np.inf, need)
+        low = np.full(len(label), np.inf)
+        for w, g in single:
+            low[w] = g.min(0)
+        w, least = across[0], across[4]
+        k, g = self._exact(parts, across, least < need[w])
+        np.minimum.at(low, w[k], g)
+        if not (low < need).any():
+            return None
+        g0 = self.gaps({n: q[:1] for n, q in paths.items()})[0][0]
+        bad = (low < need) & (low < g0 - slack)
+        if not bad.any():
+            return None
+        k = int(np.argmin(np.where(bad, low - need, np.inf)))
+        return Near(float(low[k]), label[k])
+
+    def closest(self, paths: Mapping[str, np.ndarray]) -> float:
+        """The smallest gap over every combination of two arms' positions, not counting an arm against itself."""
+        self = self.now()
+        names, parts, single, across = self._alone_and_across({n: np.atleast_2d(np.asarray(q, float)) for n, q in paths.items()})
+        own, least = self._pairs(names)[4], across[4]
+        best = min((float(g[:, ~own[w]].min()) for w, g in single if (~own[w]).any()), default=np.inf)
+        near = least == least.min()                        # start with the likeliest: it leaves few others to work out
+        best = min(best, float(self._exact(parts, across, near)[1].min()))
+        rest = self._exact(parts, across, (least < best) & ~near)[1]
+        return min(best, float(rest.min())) if len(rest) else best
 
     def alone(self, name: str, gap: float = PLAN_GAP + 0.01):
         """For a planner: what one arm's positions would bring too close to its own links or the pole, by the guard's own
@@ -223,8 +298,9 @@ class Scene:
             if len(path) > 1 and np.abs(path - path[0]).max() > 1e-9:
                 near = self.trouble({name: path}, gap)
             else:
-                g, label, own = self.gaps({name: path[:1]})
-                short = g[0] - self.needs(label, own, gap)
+                now = self.now()
+                g, label, own = now.gaps({name: path[:1]})
+                short = g[0] - now._need((name,), gap)
                 k = int(np.argmin(short))
                 near = Near(float(g[0, k]), label[k]) if short[k] < 0 else None
             return None if near is None else str(near)

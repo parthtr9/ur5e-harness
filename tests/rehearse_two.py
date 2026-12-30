@@ -12,6 +12,7 @@ The kinds, what each needs and how the build must end stand in EXPECT, NEEDS and
 The last line but one is RESULT, for people; the last one RESULT_JSON {...}, for programs.
 """
 import argparse
+import collections
 import json
 import os
 import sys
@@ -24,7 +25,7 @@ from types import SimpleNamespace
 
 # How a build with that trouble must end. finishes: every brick on, by itself; asks: PLEASE HELP, both arms home.
 EXPECT = {
-    "miss": "finishes", "slip": "finishes", "aside": "finishes", "high": "finishes", "stiff": "finishes", "again": "finishes",
+    "miss": "finishes", "slip": "finishes", "aside": "finishes", "high": "finishes", "rock": "finishes", "stiff": "finishes", "again": "finishes",
     "drop": "finishes", "none": "finishes", "fall": "finishes", "tumble": "finishes", "side": "finishes", "long": "finishes",
     "bump": "finishes", "hard": "finishes", "catch": "finishes", "colour": "asks", "misread": "finishes", "shift": "asks",
     "late": "finishes", "lost": "finishes", "borrow": "finishes", "nospare": "asks", "blocked": "finishes", "apart": "finishes",
@@ -50,6 +51,7 @@ ABOUT = {
     "slip": "it slips out of the fingers during the search",
     "aside": "it comes off the studs as the hand opens, and lies beside them",
     "high": "one end stays 1 mm up until both ends are pressed",
+    "rock": "it sits 1.4 mm high until both its ends are pressed, a 2x2 on the two sides the jaws held",
     "stiff": "it sits 1.4 mm high through three repairs, and goes down when it is pressed after the automatic second start",
     "again": "its studs aren't found four times running: the build gives up and starts afresh by itself, once",
     "drop": "it falls while being lifted off the table",
@@ -105,6 +107,9 @@ ap.add_argument("--spots", default="right:-5,-23;right:-9,-11;right:-14,-4;left:
 ap.add_argument("--colours", default="", help="one per spot, for a design that asks for colours")
 ap.add_argument("--design", default=str(W.REPO_ROOT / "designs" / "pyramid_two.yaml"))
 ap.add_argument("--photo", help="a picture from the overhead camera: rehearse with the bricks that really lie there")
+ap.add_argument("--stock", help="these loose bricks instead of those in the photo: a list urcell.stock wrote")
+ap.add_argument("--plate-file", default="", metavar="FILE", help="keep what the arms saw of the plate there, as a real build does in calibration/plate.json: "
+                "a second rehearsal with the same file knows the plate from the first")
 ap.add_argument("--breaks", default="", metavar="S,S", help="the program breaks this many seconds in, and is started again")
 ap.add_argument("--cut", default="", metavar="N:S,...", help="the program breaks S seconds into the Nth time something is put right")
 ap.add_argument("--bricks", default="99", help="stop after this many")
@@ -113,9 +118,14 @@ ap.add_argument("--alone", action="store_true", help="first the right arm presse
 ap.add_argument("--trouble", default="", help="see above")
 ap.add_argument("--list-kinds", action="store_true", help="print every kind of trouble as JSON, and nothing else")
 ap.add_argument("--on", default="", metavar="N,N", help="these bricks of the design are on the plate already")
+ap.add_argument("--checker", default="on", choices=["on", "off"], help="as for the real program")
+ap.add_argument("--late", type=float, default=0.15, help="s the overhead picture is older than the joints the checker is told")
+ap.add_argument("--cable", type=float, default=27, help="pixels (2.2 mm each) that a loose cable hangs beside the arms in the overhead picture")
+ap.add_argument("--tint", type=float, default=0.125, help="how much bluer the overhead camera shows everything while an arm is in view: its white balance")
 ap.add_argument("--blind", action="store_true", help="the camera can't tell bricks on the plate apart, as with one colour side by side")
 ap.add_argument("--pictures", default=tempfile.mkdtemp(), help="where the pictures of each check go")
 opt = ap.parse_args()
+os.environ["URCELL_REHEARSAL"] = "1"                      # its pictures are no evidence
 TROUBLE = {}
 for x in filter(None, opt.trouble.split(",")):
     n, kind = x.split(":")
@@ -181,6 +191,8 @@ else:
     TABLE = [studs.Seen(s, c, float(np.arctan2(T[1, 0], T[0, 0]))) for (_, s), c in zip(SPOTS, COLOURS)]
 
 
+if opt.stock:
+    TABLE = [studs.Seen(np.array(s["xy"]), s["colour"], s["yaw"], tuple(s["studs"])) for s in json.loads(Path(opt.stock).read_text(encoding="utf-8")) if s["arms"]]
 for k in (int(x) - 1 for x in opt.on.split(",") if x):
     b = DESIGN[k]
     placed.append(dict(mid=np.array(b.middle), layer=b.layer, sunk=STUD, half=np.array([b.cols, b.rows]) / 2 + 0.2, yaw=0.0, b=b,
@@ -365,7 +377,11 @@ class Robot:
                 if b.get("stuck"):                        # each end has to be pressed by itself
                     k = 0 if b["b"].cols >= b["b"].rows else 1
                     b["stuck"].discard(int(np.sign(np.round((c[k] - b["mid"][k]) * 2))))
-                    if b["b"].size == (2, 2):             # either way across it
+                    if "way" in b:
+                        k = b["way"]
+                        b["stuck"] = b.get("still", {1, -1}) - {int(np.sign(np.round((c[k] - b["mid"][k]) * 2)))}
+                        b["still"] = set(b["stuck"])
+                    elif b["b"].size == (2, 2):           # either way across it
                         b["stuck"].discard(int(np.sign(np.round((c[1] - b["mid"][1]) * 2))))
                 if not b.get("stuck") and off_by(b) < 0.1:
                     b["sunk"], f = min(STUD, b["sunk"] + h - z), 25.0
@@ -428,7 +444,7 @@ class Jaws:
             if off(lies, r.plate.yaw + b.turn, b.size == (2, 2)) > np.radians(2):
                 wrong.append(f"{r.name} turned {b} wrongly")
             p = dict(mid=np.array(r.target), layer=r.layer, sunk=r.sunk, half=r.half(), yaw=0.0, b=b, was=r.held)
-            kind = goes_wrong(b, "aside", "cut", "high", "stiff", "shift")
+            kind = goes_wrong(b, "aside", "cut", "high", "rock", "stiff", "shift")
             if kind == "cut":
                 BREAK_AT.add(b)
             if kind in ("aside", "cut"):
@@ -437,6 +453,10 @@ class Jaws:
                 p.update(mid=p["mid"] + [0.4 * away, 0.6], sunk=0.0, yaw=np.radians(6))
             if kind == "high":
                 p.update(sunk=STUD - 0.001, stuck={1, -1} if b.size[0] > 2 else {1})
+            if kind == "rock":
+                p.update(sunk=STUD - 0.0014, stuck={1, -1})
+                if b.size == (2, 2):                      # not the way the plain presses go, along it as it was held
+                    p["way"] = 1 if abs(np.cos(r.across() - r.plate.yaw)) > 0.7 else 0
             if kind == "stiff":                           # brick 8, 2026-12-28; nobody knows what held it up
                 p.update(sunk=STUD - 0.0014, stiff=True)
             if kind == "shift":
@@ -563,7 +583,14 @@ if not opt.on and whole_build("light"):
         return look_at_plate(cell, np.full_like(image, 255) if blinded[0] >= 0 else image)
     stock.Cell.plate_shift = glaring
 manip_cli._tcp_offset, W.save_plate = lambda arm: T_FT, lambda **_: None
+if opt.plate_file:
+    import shutil
+    if not Path(opt.plate_file).exists():
+        shutil.copy(U.PLATE_FILE, opt.plate_file)
+    U.PLATE_FILE = W.PLATE_FILE = Path(opt.plate_file)
+    W.save_plate = lambda **what: U.save_plate(Path(opt.plate_file), **what)      # its own default path is the real file
 W.learned_offset = lambda name: (0.0, 0.0)             # what the real camera gets wrong, the stand-in does not
+W.look_fix = lambda cal: None
 studs.coloured_bricks = lambda *a: [s for r in sims.values() for x in list(r.loose) if x.studs in a[4]             # those lying there now
                                     for s in [turned(inverse(W.T_table_bench(r.cal)), x)]]
 W.TwoNotes.__init__.__defaults__ = (Path(tempfile.mkdtemp()) / "two.json",)
@@ -587,16 +614,26 @@ def see_brick(b, rough):
 
 
 W.TurnBuilder._see_brick = see_brick
+W.TurnBuilder._glimpse = lambda b, rough, image, T: known_at(b, rough)               # what the picture shows is worked out for real
 
 
 def clear(b, rough):
     b.p.sleep(0.4)
+    b.looked = None, inverse(b.p.cal.T_base_table) @ b.p.flange() @ b.p.cal.T_flange_cam
+    return known_at(b, rough)
+
+
+def known_at(b, rough):
     s = min(sims[b.p.arm.name].known, key=lambda s: np.linalg.norm(s.xy - rough))
     return Loose(s.xy, s.yaw, 0.9, s.colour, s.studs)
 
 
 def see_on(b, brick, want, top):                          # the wrist camera over the plate, half a millimetre off
     b.p.sleep(0.4)
+    return judge_on(b, brick, want, top)
+
+
+def judge_on(b, brick, want, top):
     r = sims[b.p.arm.name]
     if opt.blind:
         raise vision.VisionError("that isn't a 2x4 brick: 64 x 16 mm")
@@ -611,7 +648,83 @@ def see_on(b, brick, want, top):                          # the wrist camera ove
     return Loose(r.flat(p["mid"]) + seen_off(b) + [0.0005, 0.0], r.plate.yaw + p["b"].turn + p["yaw"], 0.9, p["was"].colour, p["b"].size)
 
 
-W.TurnBuilder._see_on = see_on
+W.TurnBuilder._see_on, W.TurnBuilder.judge_on = see_on, judge_on
+
+
+LATE = opt.late
+
+
+class Above:
+    """What the overhead camera shows the checker: the plate with what is on it now, and the arms, much coloured, as the worst case."""
+    eye = None
+
+    def __init__(self, serial): pass
+    def __enter__(self): return self
+    def __exit__(self, *_): pass
+
+    def frame(self):
+        import cv2
+        was = tuple(Above.was) or [(0.0, {n: x.now()[0] for n, x in sims.items()})]           # as it stood LATE before it was asked
+        joints = min(was, key=lambda w: abs(w[0] - (time.monotonic() - LATE)))[1]
+        time.sleep(0.17)
+        e, im = Above.eye, PHOTO.astype(np.float32) * 0.8           # its short exposure
+        part = im[e.y:e.y + e.shape[0], e.x:e.x + e.shape[1]]
+        ink = dict(brown=(66, 75, 121), red=(55, 33, 137), blue=(112, 72, 45), yellow=(65, 115, 178), green=(60, 120, 40))
+        for p in sorted(placed, key=lambda p: p["layer"]):
+            m = e.cover(*(p["mid"] - (np.array([p["b"].cols, p["b"].rows]) - 1) / 2), p["layer"], p["b"].cols, p["b"].rows)[..., None]
+            part[:] = part * (1 - m) + m * np.float32(ink.get(p["was"].colour, (112, 72, 45)))
+        arms, C.ARM = C.ARM, 0
+        arm, (v, u) = e.arms([joints]), np.mgrid[:e.shape[0], :e.shape[1]]
+        part[arm] = (70, 72, 70)                          # grey, with small coloured things on it, as the real ones: a plug, a cable, a lid
+        part[arm & (u % 12 < 5) & (v % 12 < 5)] = (150, 95, 60)
+        away = cv2.distanceTransform((~arm).astype(np.uint8), cv2.DIST_L2, 5)
+        part[(away > opt.cable) & (away < opt.cable + 5) & (u % 24 < 11)] = (150, 95, 60)           # a loose blue cable, seen in bits
+        C.ARM = arms
+        blue = opt.tint * float(np.clip(arm.mean() / 0.05, 0, 1)) + np.random.default_rng(int(time.monotonic() * 5)).normal(0, 0.01)
+        im *= np.float32([1 + blue, 1, 1 - blue])
+        im += cv2.resize(np.random.default_rng().normal(0, 14, (90, 160, 3)).astype(np.float32), im.shape[1::-1], interpolation=cv2.INTER_CUBIC)
+        return np.clip(im, 0, 255).astype(np.uint8)
+
+
+Above.was = collections.deque(maxlen=60)
+
+
+def remember():                                           # the real picture and the joints are never of the same moment; here they were, and so
+    while True:                                           # nobody saw that bits of a moving arm pass for bricks (2026-12-30)
+        Above.was.append((time.monotonic(), {n: x.now()[0] for n, x in list(sims.items())}))
+        time.sleep(0.02)
+
+
+threading.Thread(target=remember, daemon=True).start()
+
+
+def watch_over(paper, design, serial, state, log, camera, real=W.watch_over):
+    return real(paper, design, serial, state, log, Above)
+
+
+def near_look(image, optics, T, items):                   # the wrist camera in passing
+    time.sleep(0.3)
+    out = []
+    for i in items:
+        b = DESIGN[i["number"]]
+        p = min((p for p in list(placed) if p["b"] == b), key=off_by, default=None)
+        wrong_by = 0 if p is None else off_by(p)
+        said = "unclear" if p is None else "off" if wrong_by > 0.5 or goes_wrong(b, "misread") else "fine"
+        out.append((i["number"], said, list(i["want"]) if said == "off" else None))
+        print(f"in passing: brick {i['number'] + 1} {said}", flush=True)
+    return out
+
+
+from urcell import checker as C
+new_eye = C.Eye.__init__
+
+
+def keep_eye(e, *a, **kw):
+    new_eye(e, *a, **kw)
+    Above.eye = e
+
+
+C.Eye.__init__, C.near_look, W.watch_over = keep_eye, near_look, watch_over
 seen_of_plate = W.TurnBuilder._see_strays
 
 
@@ -710,11 +823,24 @@ def check_paths(g, paths):
     return start_path(g, paths)
 
 
+def once_more_later():
+    if STANDOFF:
+        TROUBLE[DESIGN.index(STANDOFF.pop())]["standoff"] = 1       # one steps aside or goes home for another reason, waiting for its turn, say: not this trouble
+
+
 def travel(cfg, b, goal, speed):
-    if STANDOFF and np.abs(goal - PoseStore(REAL_FILE).get(b.p.arm.name, "home")).max() < 1e-6:
-        TROUBLE[DESIGN.index(STANDOFF.pop())]["standoff"] = 1       # one goes home for another reason, waiting for its turn, say: not this trouble, so once more later
+    if np.abs(goal - PoseStore(REAL_FILE).get(b.p.arm.name, "home")).max() < 1e-6:
+        once_more_later()
     way_of(cfg, b, goal, speed)
-    if b.p.arm.name in HOLDUP and np.abs(goal - PoseStore(REAL_FILE).get(b.p.arm.name, "home")).max() < 1e-6:
+
+
+def aside(b):
+    once_more_later()
+    t0 = time.perf_counter()
+    step_aside(b)
+    YIELDS.append(time.perf_counter() - t0)
+    print(f"*** {b.p.arm.name} {'went home' if b._away else 'stepped aside'} in {YIELDS[-1] * opt.fast:.1f} s", flush=True)
+    if b.p.arm.name in HOLDUP:
         happened(HOLDUP.pop(b.p.arm.name)[0], "blocked")
         print(f"*** {b.p.arm.name} made way, brick in hand", flush=True)
 
@@ -729,6 +855,7 @@ def leave(turns, name, brick=None):
 
 
 give_back, W.Turns.leave = W.Turns.leave, leave
+YIELDS, step_aside, W.TurnBuilder.aside = [], W.TurnBuilder.aside, aside
 W.TurnBuilder._at_plate, W.travel, W.TwoGuard.crossing, W.TwoGuard.check_paths = at_plate, travel, crossing, check_paths
 STANDOFF = []                                             # the brick, while no arm may start because of the other; ends when one is sent away
 too_near, set_off, leave_it = Scene.trouble, W.TurnPicker.joint_move, W.TurnBuilder.make_way
@@ -757,7 +884,7 @@ def make_way(b):
     leave_it(b)
     if brick is not None:
         happened(brick, "standoff")
-        print(f"*** {b.p.arm.name} went home, waited and came back", flush=True)
+        print(f"*** {b.p.arm.name} went out of the way, waited and went on", flush=True)
 
 
 Scene.trouble, W.TurnPicker.joint_move, W.TurnBuilder.make_way = trouble, joint_move, make_way
@@ -780,17 +907,29 @@ W.TurnBuilder.count = counted
 over_it = W.go_over
 
 
-def go_over(b, mine):                                     # the whole model stands: some trouble only comes now
+look_at_all = W.TurnBuilder.overlook
+
+
+def disturb(mine):                                        # the whole model stands: some trouble only comes now
     for p in list(placed):
         kind = goes_wrong(p["b"], "late", "lost") if DESIGN.index(p["b"]) in mine else None
         if kind == "late":
             p.update(mid=p["mid"] + [0.4, 0.6], sunk=0.0, yaw=np.radians(8))
         if kind == "lost":
             placed[:] = [o for o in placed if o is not p]
+
+
+def go_over(b, mine):
+    disturb(mine)
     return over_it(b, mine)
 
 
-W.go_over = go_over
+def overlook(b, ks):
+    disturb(ks)
+    return look_at_all(b, ks)
+
+
+W.go_over, W.TurnBuilder.overlook = go_over, overlook
 feel, push = W.TurnBuilder.feel, W.TurnBuilder.push
 
 
@@ -846,7 +985,7 @@ if opt.alone:
 afresh = 0
 while True:
     try:
-        code = W.main([opt.design, "--speed", opt.speed, "--bricks", opt.bricks, "-y", *(["--on", opt.on] if opt.on and not K.started_again() else [])])
+        code = W.main([opt.design, "--speed", opt.speed, "--bricks", opt.bricks, "--checker", opt.checker, "-y", *(["--on", opt.on] if opt.on and not K.started_again() else [])])
         if code == K.GAVE_UP and not afresh:              # what the keeper does (urcell.keep_going)
             afresh = 1
             print("=== gave up on a brick; starting afresh, once", flush=True)

@@ -238,23 +238,29 @@ def find_brick_2x4(image: np.ndarray, optics: Optics, T_table_cam: np.ndarray, r
                      [np.column_stack([np.full(60, s * L / 2), t * W]) for s in (1, -1)])
     normal = np.repeat([[0, 1], [0, 1], [1, 0], [1, 0]], 60, axis=0).astype(float)
 
-    def score(cx, cy, yaw):
+    maps = [cv2.merge([gx[i], gy[i]]) for i in range(3)]
+
+    def scores(cx, cy, yaw):
+        """For many places (cx, cy) at one angle."""
         c, s = math.cos(yaw), math.sin(yaw)
         R = np.array([[c, s], [-s, c]])
-        q, n = (side @ R + [cx, cy]).astype(np.float32), normal @ R
-        at = lambda im: cv2.remap(im, q[None, :, 0], q[None, :, 1], cv2.INTER_LINEAR)[0]
-        e = sum(np.abs(at(gx[i]) * n[:, 0] + at(gy[i]) * n[:, 1]) for i in range(3))
-        return float(np.mean([np.minimum(k, 150).mean() for k in e.reshape(4, 60)]))
+        q, n = side @ R, normal @ R
+        u, v = (q[:, 0] + cx[:, None]).astype(np.float32), (q[:, 1] + cy[:, None]).astype(np.float32)
+        e = 0
+        for im in maps:
+            g = cv2.remap(im, u, v, cv2.INTER_LINEAR)
+            e = e + np.abs(g[..., 0] * n[:, 0] + g[..., 1] * n[:, 1])
+        return np.minimum(e, 150).reshape(-1, 4, 60).mean(2).mean(1)
 
     best = (-1.0, x, y, math.radians(ang))
     for r, st, da in ((8, 2.0, 1.5), (2, 0.5, 0.5), (0.5, 0.125, 0.125)):
         _, x0, y0, a0 = best
+        i, j = (k.ravel() for k in np.meshgrid(np.arange(-r, r + 1e-6, st), np.arange(-r, r + 1e-6, st), indexing="ij"))
         for d in np.radians(np.arange(-3, 3.1) * da):
-            for i in np.arange(-r, r + 1e-6, st):
-                for j in np.arange(-r, r + 1e-6, st):
-                    k = score(x0 + i, y0 + j, a0 + d)
-                    if k > best[0]:
-                        best = (k, x0 + i, y0 + j, a0 + d)
+            of = scores(x0 + i, y0 + j, a0 + d)
+            k = int(np.argmax(of))
+            if of[k] > best[0]:
+                best = (float(of[k]), x0 + float(i[k]), y0 + float(j[k]), a0 + d)
     s, x, y, a = best
     strongest = float(np.percentile(np.minimum(sum(np.hypot(p, q) for p, q in zip(gx, gy)), 150)[cv2.dilate(mask, np.ones((9, 9), np.uint8)) > 0], 97))
     if s < 0.35 * strongest:
@@ -279,9 +285,24 @@ AGAINST_WOOD = {             # middle, and how far off either way. Measured 2026
 }
 
 
-def from_above(image: np.ndarray, optics: Optics, T_table_cam: np.ndarray, z: float = BRICK):
+def _around(mask: np.ndarray, optics: Optics, T_table_cam: np.ndarray, z: float) -> tuple[np.ndarray, np.ndarray] | None:
+    """The part of the table plane (corners, m) with everything the mask shows, and enough around it that nothing in there changes if the
+    rest is left out: the wood is averaged over 12 cm (_against_wood)."""
+    rims = cv2.findContours((mask > 0).astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]
+    if not rims:
+        return None
+    rim = np.vstack([cv2.convexHull(r)[:, 0] for r in rims]).astype(float)
+    d = optics.rays(rim) @ T_table_cam[:3, :3].T
+    if d[:, 2].max() > -0.2:
+        return None
+    p = T_table_cam[:2, 3] + d[:, :2] * ((z - T_table_cam[2, 3]) / d[:, 2])[:, None]
+    return p.min(0) - 0.20, p.max(0) + 0.20
+
+
+def from_above(image: np.ndarray, optics: Optics, T_table_cam: np.ndarray, z: float = BRICK, part=None):
     """(picture, origin, sees): the whole table plane at height z seen square on, STEP per pixel. Pixel (0, 0) is at origin.
-    sees(mask) does the same to a mask of the camera's picture."""
+    sees(mask) does the same to a mask of the camera's picture. part: only between these two corners (m), pixel for pixel the same: the
+    whole plane is 10 million pixels, the tabletop one."""
     h, w = image.shape[:2]
     edge = np.array([(u, v) for u in np.linspace(0, w - 1, 9) for v in np.linspace(0, h - 1, 9)])
     d = optics.rays(edge) @ T_table_cam[:3, :3].T
@@ -292,6 +313,9 @@ def from_above(image: np.ndarray, optics: Optics, T_table_cam: np.ndarray, z: fl
     p = foot + d[:, :2] * ((z - T_table_cam[2, 3]) / d[:, 2])[:, None]
     lo, hi = np.maximum(p.min(0), foot - 1.6), np.minimum(p.max(0), foot + 1.6)
     n, st = np.ceil((hi - lo) / STEP).astype(int), 16
+    if part is not None:                                  # on the same grid, also for what is shrunk to a quarter
+        a, b = (np.floor((np.asarray(part[0]) - lo) / STEP / st).astype(int) * st).clip(0), np.ceil((np.asarray(part[1]) - lo) / STEP / st).astype(int) * st
+        lo, n = lo + a * STEP, np.minimum(b, n) - a
     X, Y = np.meshgrid(lo[0] + np.arange(0, n[0] + st, st) * STEP, lo[1] + np.arange(0, n[1] + st, st) * STEP)
     q = (np.column_stack([X.ravel(), Y.ravel(), np.full(X.size, z)]) - T_table_cam[:3, 3]) @ T_table_cam[:3, :3]
     want, f = q[:, :2] / np.maximum(q[:, 2:], 1e-3), np.array([optics.fx, optics.fy])
@@ -431,7 +455,7 @@ def coloured_bricks(image: np.ndarray, optics: Optics, T_table_cam: np.ndarray, 
     black are only looked for if asked for: a lamp's reflection on the wood looks like a white brick (seen 2026-12-24).
     look: a mask of the camera's picture, only there (urcell.stock makes one of the table without plate and arms).
     Bricks of one colour that touch each other are left out, and so is what isn't on wood. In the order of COLOURS."""
-    flat, lo, sees = from_above(image, optics, T_table_cam)
+    flat, lo, sees = from_above(image, optics, T_table_cam, part=None if look is None else _around(look, optics, T_table_cam, BRICK))
     use = sees(np.ones(image.shape[:2], np.uint8) if look is None else look)
     rel, near = _against_wood(flat, use)
     edge = cv2.erode(use.astype(np.uint8), np.ones((5, 5), np.uint8), borderValue=0) > 0

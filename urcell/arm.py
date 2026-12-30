@@ -160,6 +160,7 @@ class Arm:
         self._stamp, self._news, self._asked = None, 0.0, 0.0     # last reading's time stamp, when it came, last look
         self._cell_config = cell_config          # lets it make its own collision guard when it takes control
         self.guard = None                        # urcell.collision.Guard
+        self.brisk = False                       # moves that name no acceleration use the highest arms.yaml allows, not its default
         self._own_guard = False
         try:
             try:
@@ -370,9 +371,12 @@ class Arm:
         """Run every check move_joints(q) would run (caps, safety limits, floor) without moving."""
         self._prepare_joints(q, speed, accel)
 
+    def _accel(self, kind: str, accel: float | None) -> float | None:
+        return getattr(self.cfg.motion, f"max_{kind}_accel") if accel is None and self.brisk else accel
+
     def _prepare_joints(self, q, speed, accel) -> tuple[np.ndarray, float, float]:
         """Every check a joint move needs, without moving."""
-        q = check_joints(q)
+        q, accel = check_joints(q), self._accel("joint", accel)
         v, a = resolve_motion(self.cfg.motion, "joint", speed, accel)
         self._ready_to_move()
         if not self._ctl.isJointsWithinSafetyLimits(q.tolist()):
@@ -417,6 +421,12 @@ class Arm:
                              f"above the base's mounting surface, below min_height {floor * 1000:.0f} mm "
                              "in arms.yaml (it would hit the table)")
 
+    def allows(self, pose: Sequence[float]) -> bool:
+        """Would move_linear be let go to that TCP pose? Asks the controller, moves nothing. True if it can't be asked now."""
+        if self._ctl is None or self._moving:
+            return True
+        return bool(self._ctl.isPoseWithinSafetyLimits(check_pose(pose).tolist()))
+
     def _start_joints(self, q: np.ndarray, v: float, a: float) -> None:
         dist = float(np.max(np.abs(q - self.joints())))
         if not self._ctl.moveJ(q.tolist(), v, a, True):
@@ -428,7 +438,7 @@ class Arm:
                     accel: float | None = None, *, wait: bool = True) -> None:
         """moveL to TCP pose [x, y, z, rx, ry, rz] (m, rad) in a straight line."""
         pose = check_pose(pose)
-        v, a = resolve_motion(self.cfg.motion, "linear", speed, accel)
+        v, a = resolve_motion(self.cfg.motion, "linear", speed, self._accel("linear", accel))
         self._ready_to_move()
         if not self._ctl.isPoseWithinSafetyLimits(pose.tolist()):
             raise LimitError(f"{self.name}: pose {pose.round(4).tolist()} is unreachable or outside "

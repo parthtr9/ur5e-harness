@@ -67,6 +67,7 @@ def halt(host: str) -> str:
 
 def watch_links() -> None:
     """In the worker: end it, arm stopped, as soon as a command link breaks or the keeper is gone."""
+    import scipy.optimize  # noqa: F401  before keeper() waits on the input: on Windows it never finishes loading after that (2026-12-30)
     from .arm import CONTROLLED
 
     def out(text: str) -> None:

@@ -11,6 +11,7 @@ from __future__ import annotations
 import math
 import time
 from dataclasses import dataclass, replace
+from functools import lru_cache
 from typing import Callable
 
 import numpy as np
@@ -69,6 +70,11 @@ def grasp_flange(cal: Calibration, brick: BrickPose, current: np.ndarray, tip_he
     return by_turn(out, current)
 
 
+@lru_cache(maxsize=8)
+def _ray(o) -> np.ndarray:
+    return o.rays([[o.cx, LOOK_ROW * o.height]])[0]
+
+
 def look_flange(cal: Calibration, brick: BrickPose, current: np.ndarray, distance: float = LOOK_DISTANCE,
                 tilt: float = 0.0) -> list[np.ndarray]:
     """T_base_flange options with the camera pointing down at the brick, jaws already across it.
@@ -76,7 +82,7 @@ def look_flange(cal: Calibration, brick: BrickPose, current: np.ndarray, distanc
     tilt leans the view along the brick's length. That shows an end face, which shifts the
     centre a few mm along the brick, where it doesn't matter, and not across the jaws."""
     T, o, out = cal.T_base_table, cal.optics, []
-    ray = o.rays([[o.cx, LOOK_ROW * o.height]])[0]
+    ray = _ray(o)
     for turn in (math.pi / 2, -math.pi / 2):
         yaw = brick.yaw + turn
         x, z = np.array([math.cos(yaw), math.sin(yaw), 0.0]), np.array([0.0, 0, -1])
@@ -222,6 +228,9 @@ class Picker:
 
     # ------------------------------------------------------------------ moving
 
+    loaded = False                                        # a brick in the jaws, as far as is known
+    empty_v: float | None = None                          # rad/s with nothing in the jaws; None: as with a brick
+
     def _way(self, T_base_flange: np.ndarray, what: str) -> list[np.ndarray]:
         """Checked joint stops to a flange pose, or LimitError with the reason."""
         q0 = self.arm.joints()
@@ -249,8 +258,12 @@ class Picker:
         if stops is None:
             raise LimitError(f"{what}: no path that stays clear of the arm itself, the table, the camera pole and the "
                              f"other arm ({self.ws.problem(q, q) or self.ws.problem(q0, q)})")
-        self.arm.check_move(stops[0], self.v)
+        self.arm.check_move(stops[0], self.pace())
         return stops
+
+    def pace(self) -> float:
+        """rad/s for the next joint move."""
+        return self.v if self.empty_v is None or self.loaded else self.empty_v
 
     def joint_move(self, options: list[np.ndarray], what: str) -> np.ndarray:
         """Go to the first option with a clear path. Returns the one used."""
@@ -267,10 +280,10 @@ class Picker:
         travel = max(float(np.max(np.abs(b - a))) for a, b in zip([q0, *stops], stops))
         x, y, z = T[:3, 3] * 1000
         if not self.confirm(f"{what}: flange to ({x:.0f}, {y:.0f}, {z:.0f}) mm, largest joint move "
-                            f"{math.degrees(travel):.0f} deg at {self.v:g} rad/s. Clear path?"):
+                            f"{math.degrees(travel):.0f} deg at {self.pace():g} rad/s. Clear path?"):
             raise PickError("cancelled")
         for q in stops:
-            self._again(lambda: self.arm.move_joints(q, self.v))
+            self._again(lambda: self.arm.move_joints(q, self.pace()))
         return T
 
     def _again(self, move: Callable[[], None]) -> None:
@@ -361,6 +374,7 @@ class Picker:
 
     def _holding(self, offset: float | None) -> None:
         """The held brick counts as part of the arm on the collision map. offset: as in pick; None: let go."""
+        self.loaded = offset is not None
         guard = getattr(self.arm, "guard", None)
         if guard is not None:
             d, half = away_from_camera(self.cal.T_flange_cam), self.spec.length / 2

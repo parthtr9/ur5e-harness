@@ -25,7 +25,7 @@ import numpy as np
 from .arm import JOINT_LIMIT, LimitError, LinkDropped, MotionError
 from .calibration import View
 from .geometry import angle_between, apply, from_pose, inverse, transform
-from .kinematics import RADII, flange_pose, joint_line, joint_points
+from .kinematics import RADII, chain, chains, flange_pose, joint_line
 from .vision import BOARD, Optics, VisionError, find_board
 
 WIGGLE = np.radians([[0, 0, 0], [8, 0, 0], [6, 6, 10], [0, 8, 0], [-6, 6, -10], [-8, 0, 0], [-6, -6, 10],
@@ -58,39 +58,44 @@ class Zones:
 
     def violation(self, q: np.ndarray, T_bench_base: np.ndarray, tool: np.ndarray) -> str | None:
         """Why configuration q is not allowed, or None. tool: (N, 4) spheres x, y, z, r in the flange frame."""
-        joints = joint_points(q)
-        chain = np.vstack([[0, 0, 0], joints])
-        F = flange_pose(q)
-        t = apply(F, tool[:, :3])
-        base = np.vstack([a + (b - a) * s for a, b in zip(chain[1:-1], chain[2:]) for s in np.linspace(0, 1, 6)])
-        links = np.r_[np.repeat(np.maximum(RADII[:-1], RADII[1:]), 6)]
+        return next(iter(self.first_violation(np.atleast_2d(q), T_bench_base, tool)), (0, None))[1]
+
+    def first_violation(self, qs: np.ndarray, T_bench_base: np.ndarray, tool: np.ndarray) -> list[tuple[int, str]]:
+        """[(index, why)] of the first of many configurations (N, 6) that is not allowed, or []."""
+        bad = self.violations(qs, T_bench_base, tool)
+        k = int(np.argmax(bad.any(0)))                     # the first with anything wrong
+        return [(k, WHY[int(np.argmax(bad[:, k]))])] if bad[:, k].any() else []
+
+    def violations(self, qs: np.ndarray, T_bench_base: np.ndarray, tool: np.ndarray) -> np.ndarray:
+        """(6, N): which of WHY is wrong with each configuration."""
+        o, _, R = chains(qs)                               # o: the base, then the joints and the flange
+        t = tool[:, :3] @ R.transpose(0, 2, 1) + o[:, 6, None]
         # the tool against the arm's own upper arm, forearm and base column
-        for a, b, r in ((chain[0], chain[1], 0.09), (chain[1], chain[2], 0.075), (chain[2], chain[3], 0.07)):
-            s = np.clip((t - a) @ (b - a) / ((b - a) @ (b - a)), 0, 1)
-            gap = np.linalg.norm(t - (a + s[:, None] * (b - a)), axis=1) - tool[:, 3] - r
-            if gap.min() < 0.03:
-                return "the tool comes too close to the arm itself"
-        p = apply(T_bench_base, np.vstack([base, t]))
-        r = np.r_[links, tool[:, 3]]
-        wrist = np.r_[np.arange(len(base)) >= 18, np.ones(len(t), bool)]
-        if np.any(p[wrist, 2] - r[wrist] < self.clearance):
-            return "too close to the table"
-        if np.any(p[:, 2] + r > self.ceiling):
-            return "too high"
-        if np.any(np.linalg.norm(p[:, :2] - self.pole, axis=1) - r < self.pole_radius):
-            return "too close to the overhead camera's pole"
-        low = p[:, 0] - r
+        a, d = o[:, None, :3], (o[:, 1:4] - o[:, :3])[:, None]
+        v = t[:, :, None] - a
+        along = np.clip((v * d).sum(-1) / (d * d).sum(-1), 0, 1)
+        v -= along[..., None] * d
+        own = (np.sqrt((v * v).sum(-1)) - tool[:, 3, None] - _OWN_R).min((1, 2)) < 0.03
+        links = o[:, 1:6, None] + (o[:, 2:7] - o[:, 1:6])[:, :, None] * _SIXTHS
+        p = np.concatenate([links.reshape(len(o), 30, 3), t], 1) @ T_bench_base[:3, :3].T + T_bench_base[:3, 3]
+        r = np.r_[_LINK_R, tool[:, 3]]                     # from 18 on it is wrist and tool
+        x, y, top = p[..., 0], p[..., 1], p[..., 2] + r
         if self.from_right:
-            high = p[:, 0] + r
-            if np.any(high > self.other_arm_x) or np.any(high[p[:, 2] + r > self.other_arm_z] > self.other_arm_high_x):
-                return "too close to the other arm"
-        elif np.any(low < self.other_arm_x) or np.any(low[p[:, 2] + r > self.other_arm_z] < self.other_arm_high_x):
-            return "too close to the other arm"
-        if np.any(p[wrist, 1] + r[wrist] > self.people_y):
-            return "over the edge where people stand"
-        return None
+            high = x + r
+            other = (high > self.other_arm_x).any(1) | ((high > self.other_arm_high_x) & (top > self.other_arm_z)).any(1)
+        else:
+            low = x - r
+            other = (low < self.other_arm_x).any(1) | ((low < self.other_arm_high_x) & (top > self.other_arm_z)).any(1)
+        return np.stack([own, (p[:, 18:, 2] - r[18:] < self.clearance).any(1), (top > self.ceiling).any(1),
+                         (np.hypot(x - self.pole[0], y - self.pole[1]) - r < self.pole_radius).any(1), other,
+                         (y[:, 18:] + r[18:] > self.people_y).any(1)])
 
 
+WHY = ("the tool comes too close to the arm itself", "too close to the table", "too high", "too close to the overhead camera's pole",
+       "too close to the other arm", "over the edge where people stand")
+_OWN_R = np.array([0.09, 0.075, 0.07])
+_SIXTHS = np.linspace(0, 1, 6)[:, None]
+_LINK_R = np.repeat(np.maximum(RADII[:-1], RADII[1:]), 6)
 PARKED_LEFT_X = 0.72         # m: the left arm upright at its home stands past x = 0.87, so this leaves 15 cm
 PARKED_LEFT_HIGH_X = 0.45    # m: but up at the height of its level gripper
 
@@ -110,24 +115,49 @@ def tool_spheres(T_flange_cam: np.ndarray, tool_length: float) -> np.ndarray:
 
 
 def inverse_kinematics(T: np.ndarray, near: np.ndarray, steps: int = 60) -> np.ndarray | None:
-    """Nominal UR5e joints for a flange pose, starting from near. Within a few mm of the real arm: enough for viewpoints."""
-    q = np.array(near, float)
-
-    def err(q):
-        F = flange_pose(q)
-        R = T[:3, :3] @ F[:3, :3].T
-        w = 0.5 * np.array([R[2, 1] - R[1, 2], R[0, 2] - R[2, 0], R[1, 0] - R[0, 1]])
-        if np.trace(R) < 1.0:                              # over 90 deg away: keep the direction, full length
-            w = w / max(np.linalg.norm(w), 1e-9)
-        return np.r_[T[:3, 3] - F[:3, 3], 0.3 * w]
+    """Nominal UR5e joints for a flange pose, starting from near. Within a few mm of the real arm: enough for viewpoints.
+    72% of a build's planning was in here (2026-12-29), so it is in plain numbers with the exact derivatives instead of differences."""
+    q = [float(x) for x in near]
+    (ta, tb, tc, tx), (td, te, tf, ty), (tg, th, ti, tz) = np.asarray(T, float)[:3].tolist()
     for _ in range(steps):
-        e = err(q)
-        if np.linalg.norm(e) < 2e-4:
-            return q
-        J = np.column_stack([(err(q + d) - e) / 1e-6 for d in 1e-6 * np.eye(6)])
-        dq = -np.linalg.solve(J.T @ J + 1e-5 * np.eye(6), J.T @ e)
-        q += dq * min(1.0, 0.3 / max(np.abs(dq).max(), 1e-9))
+        frames, (a, b, c, d, e, f, g, h, i) = chain(q)
+        x, y, z = frames[6][0]
+        # R = wanted @ now.T, how far there is still to turn; w = its axis times sin of the angle
+        r00, r01, r02 = ta * a + tb * b + tc * c, ta * d + tb * e + tc * f, ta * g + tb * h + tc * i
+        r10, r11, r12 = td * a + te * b + tf * c, td * d + te * e + tf * f, td * g + te * h + tf * i
+        r20, r21, r22 = tg * a + th * b + ti * c, tg * d + th * e + ti * f, tg * g + th * h + ti * i
+        wx, wy, wz = 0.5 * (r21 - r12), 0.5 * (r02 - r20), 0.5 * (r10 - r01)
+        far = r00 + r11 + r22 < 1.0                        # over 90 deg away: keep the direction, full length
+        size = math.sqrt(wx * wx + wy * wy + wz * wz)
+        if far:
+            big = max(size, 1e-9)
+            wx, wy, wz = wx / big, wy / big, wz / big
+        ex, ey, ez = tx - x, ty - y, tz - z
+        if math.sqrt(ex * ex + ey * ey + ez * ez + 0.09 * (wx * wx + wy * wy + wz * wz)) < 2e-4:
+            return np.array(q)
+        rows = []                                          # one per joint: how that error changes with it
+        for (ox, oy, oz), (ax, ay, az) in frames[:6]:
+            lx, ly, lz = x - ox, y - oy, z - oz
+            # turning the hand by a turns R by -R [a]x
+            m21, m12 = -(r20 * -az + r22 * ax), -(r10 * ay - r11 * ax)
+            m02, m20 = -(r00 * ay - r01 * ax), -(r21 * az - r22 * ay)
+            m10, m01 = -(r11 * az - r12 * ay), -(r00 * -az + r02 * ax)
+            ux, uy, uz = 0.5 * (m21 - m12), 0.5 * (m02 - m20), 0.5 * (m10 - m01)
+            if far and size > 1e-9:
+                k = ux * wx + uy * wy + uz * wz
+                ux, uy, uz = (ux - k * wx) / size, (uy - k * wy) / size, (uz - k * wz) / size
+            elif far:
+                ux, uy, uz = ux / 1e-9, uy / 1e-9, uz / 1e-9
+            rows.append((-(ay * lz - az * ly), -(az * lx - ax * lz), -(ax * ly - ay * lx), 0.3 * ux, 0.3 * uy, 0.3 * uz))
+        J = np.array(rows)                                 # transposed already
+        dq = np.linalg.solve(J @ J.T + _DAMP, J @ np.array((ex, ey, ez, 0.3 * wx, 0.3 * wy, 0.3 * wz)))
+        dq = dq.tolist()
+        k = -min(1.0, 0.3 / max(max(map(abs, dq)), 1e-9))
+        q = [u + k * v for u, v in zip(q, dq)]
     return None
+
+
+_DAMP = 1e-5 * np.eye(6)
 
 
 def visible(T_cam_board: np.ndarray, optics: Optics) -> int:
@@ -159,10 +189,9 @@ class Workspace:
         if step > self.max_step:
             return "too large a joint move"
         path = joint_line(q0, q1, max(2, int(step / math.radians(2)) + 1))
-        for q in path:
-            why = self.zones.violation(q, self.T_bench_base, self.tool)
-            if why:
-                return why
+        bad = self.zones.first_violation(path if step else path[:1], self.T_bench_base, self.tool)
+        if bad:
+            return bad[0][1]
         return self.own(np.array(path)) if self.own else None
 
     def connect(self, q0: np.ndarray, q1: np.ndarray, tries: int = 250) -> list[np.ndarray] | None:
@@ -172,13 +201,13 @@ class Workspace:
         if self.problem(q1, q1) or self.problem(q0, q0):
             return None                                    # no way round helps if an end isn't allowed
         rng = np.random.default_rng(0)                     # the same plan every time
-        best = None
-        for _ in range(tries):
-            via = q0 + rng.uniform(0, 1) * (q1 - q0) + np.r_[rng.uniform(-0.45, 0.45, 4), 0, 0]
-            size = np.abs(via - q0).max() + np.abs(q1 - via).max()
-            if (best is None or size < best[0]) and self.problem(q0, via) is None and self.problem(via, q1) is None:
-                best = (size, via)
-        return None if best is None else [best[1], q1]
+        vias = np.array([q0 + rng.uniform(0, 1) * (q1 - q0) + np.r_[rng.uniform(-0.45, 0.45, 4), 0, 0] for _ in range(tries)])
+        size = np.abs(vias - q0).max(1) + np.abs(q1 - vias).max(1)
+        ok = ~self.zones.violations(vias, self.T_bench_base, self.tool).any(0)          # all at once: most of them end here
+        for k in np.argsort(size, kind="stable"):          # the shortest way first, so the first that is clear is the one
+            if ok[k] and self.problem(q0, vias[k]) is None and self.problem(vias[k], q1) is None:
+                return [vias[k], q1]
+        return None
 
 
 def candidates(ws: Workspace, optics: Optics) -> list[tuple[np.ndarray, np.ndarray]]:

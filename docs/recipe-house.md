@@ -10,6 +10,12 @@ arms is in the [README](../README.md) and [cli.md](cli.md).
 > It was **not yet one unbroken run**: the program ended once by mistake (fixed, see below) and was started again by hand with `resume`.
 > Anything marked **[not proven]** below has not been shown on the real arms.
 
+## Third full build, with the faster program
+
+30 December 2026, 02:58 to 03:11, speed 1.0: **30 of 30 on in 12.1 minutes**, `THE MODEL MATCHES THE DESIGN`. The same house, in another building order and with
+another split between the arms. It stopped at brick 11 when Windows refused to replace the notes file, and was resumed by hand after a minute. Bricks 9, 18, 26 and 29
+needed repairs, all done by the arms. The program below is this faster one; the times and the advice on speed further down are from 28 December. What changed is in the [README](../README.md#what-makes-it-faster).
+
 ## Second full build, at speed 1.0
 
 28 December 2026, 16:08 to 16:41, filmed: **30 of 30 on in 32.6 minutes**, `THE MODEL MATCHES THE DESIGN`. Slower than at 0.8 (27.5 minutes), because

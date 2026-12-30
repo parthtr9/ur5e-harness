@@ -24,7 +24,7 @@ import numpy as np
 
 from .arm import ArmError, LimitError
 from .geometry import inverse
-from .studs import AGAINST_WOOD, BRICK, PITCH, STEP, Seen, _against_wood, coloured_bricks, from_above
+from .studs import AGAINST_WOOD, BRICK, PITCH, STEP, Seen, _against_wood, coloured_bricks, _around, from_above
 
 # The tabletop's corners in the bench frame, m, off the overhead picture of 2026-12-25; its right end is out of view.
 TABLE = np.array([(-0.645, -0.500), (1.150, -0.474), (1.150, 0.125), (-0.645, 0.100)])
@@ -113,8 +113,9 @@ class Cell:
     def left_over(self, image: np.ndarray, found: list[Seen], joints=None) -> list[dict]:
         """What stands out from the wood and is in no found brick: {"xy", "size" (m), "colour" or None, "why"}. With a colour
         it may well be a brick that was missed. Other objects are only told apart from the arms if their joints are given."""
-        flat, lo, sees = from_above(image, self.optics, self.T_bench_cam)
-        use, table = sees(self.look(image.shape, joints)), sees(self.look(image.shape))
+        whole = self.look(image.shape)
+        flat, lo, sees = from_above(image, self.optics, self.T_bench_cam, part=_around(whole, self.optics, self.T_bench_cam, BRICK))
+        use, table = sees(self.look(image.shape, joints)), sees(whole)
         rel, near = _against_wood(flat, use)
         light, red, blue = rel[..., 0], rel[..., 1], rel[..., 2]
         tint = np.hypot(red, blue)
@@ -159,7 +160,7 @@ class Cell:
     def plate_shift(self, image: np.ndarray) -> tuple[float, float] | None:
         """(m, rad) between where the white plate is seen and where the calibration has it; None if it isn't in clear view.
         The overhead camera gets knocked (2 degrees and up to 2 cm, seen 2026-12-25), and then every brick's place is wrong."""
-        flat, lo, _ = from_above(image, self.optics, self.T_bench_cam, 0.003)
+        flat, lo, _ = from_above(image, self.optics, self.T_bench_cam, 0.003, (self.plate.min(0) - 0.09, self.plate.max(0) + 0.09))
         want = (self.plate - lo) / STEP
         (x0, y0), (x1, y1) = np.maximum(want.min(0) - 60, 0).astype(int), (want.max(0) + 60).astype(int)
         least, best = flat[y0:y1, x0:x1].min(2), None

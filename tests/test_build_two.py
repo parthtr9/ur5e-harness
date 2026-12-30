@@ -250,7 +250,7 @@ def test_one_gives_up_and_the_other_ends_cleanly(tmp_path):
     go, b, notes = crew(shared, tmp_path)
     aside = []
     for n, x in b.items():
-        x.aside = lambda n=n, x=x: aside.append(n) or x.look(HOME[n], x.plate.yaw, 0, 0.21, "Away from the plate")
+        x.home = lambda n=n, x=x: aside.append(n) or x.look(HOME[n], x.plate.yaw, 0, 0.21, "Away from the plate")
         x.mends = 1
     b["left"].press_top = lambda *a: b["left"].rise() or (_ for _ in ()).throw(U.Astray("made to fail", 0.0017))
     b["left"].see_on = lambda *a: (_ for _ in ()).throw(U.Missing("there is no brick there"))
@@ -816,3 +816,183 @@ def test_the_final_check_never_passes_what_nothing_confirmed(tmp_path, monkeypat
         monkeypatch.setattr(b, name, f)
     assert W.go_over(b, [5])[5][0] == state
     assert (b.known == {U.place_of(brick): "empty"}) == isinstance(high, Exception)
+
+
+# ------------------------------------------------------------------------------------------- stepping aside, not home
+
+
+def test_what_lies_behind_a_moving_arm_is_free_again():
+    a, b, guard = dots()
+    guard.check_paths({"left": way(0.5, 1.5)})                       # away from the right arm
+    a.q = np.r_[1.0, np.zeros(5)]                                    # half way, and still moving
+    assert guard.heading("left")[0] == 1.5 and guard.heading("right")[0] == 0.0
+    guard.drive("right")
+    guard.check_paths({"right": way(0.0, 0.8)})                      # must not wait: until 2026-12-29 the whole of left's path was taken till it ended
+    with pytest.raises(W.Halted):                                    # but what it still has to do is
+        threading.Timer(0.1, guard.fault, ["enough"]).start()
+        guard.check_paths({"right": way(0.0, 1.2)})
+
+
+def dodger(monkeypatch, parks, at=0.3):
+    """The right arm on a line at `at`, holding a brick, the left one working at 1.0 on its way out to 1.5."""
+    a, b, guard = dots()
+    b.q, gone = np.r_[at, np.zeros(5)], []
+    monkeypatch.setattr(W, "apart", lambda scene, paths: float(np.abs(np.subtract.outer(*(np.atleast_2d(p)[:, 0] for p in paths.values()))).min()))
+    x = object.__new__(HandBuilder)
+    x.parks = [np.r_[p, np.zeros(5)] for p in parks]
+
+    def move(q, v):
+        guard.check_paths({"right": np.linspace(b.q, q, 40)})
+        b.q = np.array(q)
+        gone.append(round(float(q[0]), 2))
+    b.move_joints, b.safety_mode = move, lambda: W.CAN_MOVE[0]
+    x.p = SimpleNamespace(arm=b, ws=SimpleNamespace(problem=lambda p, q: None), v=0.8, _again=lambda f: f(), log=lambda s: None)
+    x.home, x.back, x.rise = lambda: gone.append("home"), lambda: gone.append("back"), lambda: None
+    x.turns = SimpleNamespace(guard=guard, others_work=lambda n: [("left", way(1.0, 1.0), way(1.0, 1.5))])
+    guard.drive("right")
+    return x, a, b, guard, gone
+
+
+def test_an_arm_in_the_way_steps_aside_only_as_far_as_it_takes(monkeypatch):
+    x, a, b, guard, gone = dodger(monkeypatch, [-1.0, 0.1, -0.2, 0.98])
+    guard._blocked["left"], guard._wants["left"] = True, way(1.0, 0.12)          # what the left arm wants to do next
+    x.aside()
+    assert gone == [-0.2] and not x._away                            # 0.1 is nearer, but in the way of that; never home
+    x._goal = np.r_[-2.0, np.zeros(5)]
+    assert x.scoot(W.WORTH) and gone[-1] == -1.0                     # nearer to where it goes next
+    assert not x.scoot(W.WORTH)                                      # nothing to gain any more
+
+
+def test_a_waiting_place_does_not_block_the_other_ones_way_out(monkeypatch):
+    x, a, b, guard, gone = dodger(monkeypatch, [1.4, 0.1], at=1.3)
+    x.turns.others_work = lambda n: [("left", way(0.5, 0.5), way(0.5, 1.5))]
+    a.q = np.r_[0.5, np.zeros(5)]
+    monkeypatch.setattr(guard, "crossing", lambda *a: None)
+    monkeypatch.setattr(guard, "check_paths", lambda p: None)
+    x.aside()
+    assert gone == [0.1]                                             # 1.4 is ten times nearer, but there the left arm wants to go next
+    x.parks, b.q = x.parks[:1], np.r_[1.3, np.zeros(5)]
+    x.aside()
+    assert gone == [0.1, 1.4]                                        # better than home: once it does want out, this arm steps aside again
+
+
+def test_a_waiting_hand_over_the_plate_makes_room_for_the_one_whose_turn_it_is():
+    """2026-12-29, rehearsal: the right arm waited for brick 15 with its hand over the plate's edge, the left one for the plate to place it."""
+    over = {"left": False, "right": True}
+    t = W.Turns([None] * 3, set(), [0, 1, 2], SimpleNamespace(check_halt=lambda: None), over.get, ["left", "right"])
+    t.queue.update(right=1)
+    assert not t.in_the_way("right")                                 # nobody needs the plate
+    t.queue.update(left=0)
+    assert t.in_the_way("right") and not t.in_the_way("left") and not t.free("left", 0)
+    over["right"] = False
+    assert not t.in_the_way("right") and t.free("left", 0)
+    over["right"], t.plate = True, "right"
+    assert not t.in_the_way("right")                                 # it is working there
+
+
+def test_an_arm_at_the_plate_gives_way_on_a_straight_line_too(tmp_path, monkeypatch):
+    """2026-12-29, rehearsal: left on its way down to feel the plate, right lifting its first brick: neither could go on."""
+    b = crew(world(), tmp_path)[1]["left"]
+    done, guard, rank = [], b.turns.guard, []
+
+    def survey(self, *a, **kw):
+        rank.append(guard._yields.get("left"))
+        with guard.can_yield("left", (False, "left")):
+            pass                                                     # a joint move on the way must not forget the rest
+        assert guard._yields.get("left") == rank[-1]
+        done.append("look")
+        if len(done) == 1:
+            raise W.InTheWay("the arms block each other")
+    monkeypatch.setattr(U.Builder, "survey", survey)
+    monkeypatch.setattr(b, "make_way", lambda: done.append("way"))
+    b.survey()
+    assert done == ["look", "way", "look"] and rank[0] == (True, "left") and not guard._yields and b.turns.plate is None
+
+
+def test_two_arms_do_not_dodge_each_other_for_ever(monkeypatch):
+    x, a, b, guard, gone = dodger(monkeypatch, [0.0, 0.2, 0.4])
+    clock = [0.0]
+    monkeypatch.setattr(W.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(guard, "check_paths", lambda p: None)
+    monkeypatch.setattr(guard, "blocks", lambda n: True)             # wherever it goes, the other one still can't start
+    for _ in range(200):
+        clock[0] += 0.1
+        x.alive()
+    assert len(gone) == W.SCOOTS + 1 and gone[-1] == "home" and "home" not in gone[:-1]          # then it stays there
+    x._return()
+    assert gone[-1] == "back" and not x._away
+
+
+def test_if_the_other_arm_sets_off_meanwhile_it_goes_home_instead(monkeypatch):
+    x, a, b, guard, gone = dodger(monkeypatch, [0.0])
+    monkeypatch.setattr(guard, "check_paths", lambda p: (_ for _ in ()).throw(W.InTheWay("the arms block each other")))
+    x.aside()
+    assert gone == ["home"] and x._away and not guard._yields
+
+
+def test_each_brick_is_fetched_from_where_the_other_arm_does_not_get_in_the_way(bench):
+    builders, scene, design, steps, table = bench
+    for b in builders.values():
+        b.seen, b.built = [], []
+    work = W.on_the_plate(builders, design, steps)
+    assert sorted(work) == list(range(6)) and W.meanwhile(steps, 0) == [next(k for k, n in steps if n != steps[0][1])] and W.meanwhile(steps, 3) == [2]
+    near = table("left", (0.45, -0.11))                              # in the right arm's way at some of its bricks
+    spots = [near, *(table("left", s) for s in W.BRICK_SPOTS["left"])]
+    pick = W.pick_bricks(builders, scene, design, steps, "left", spots, work)
+    assert len(set(pick)) == 3 and 0 not in pick[1:]                 # if at all, for its first one, while the right arm does nothing
+    loose = {"left": [spots[1], near, spots[2]], "right": [table("right", s) for s in W.BRICK_SPOTS["right"]]}
+    room = W.plan_together(builders, scene, design, steps, loose)
+    assert [np.allclose(t, near) for t in builders["left"].tight] == [True] and builders["right"].tight == []           # only that one has to wait
+    assert min(room.values()) >= W.PLAN_GAP + W.ROOM
+
+
+def test_the_waiting_places_are_beside_the_plate_and_clear_of_the_other_arm(bench):
+    builders, scene, design, steps, table = bench
+    work = W.on_the_plate(builders, design, steps)
+    for n, other in (("left", "right"), ("right", "left")):
+        b = builders[n]
+        places = W.waiting_places(b, n == "left")
+        assert len(places) > 20
+        cells = [(inverse(b.p.cal.T_base_table) @ flange_pose(q) @ np.r_[b.p.cal.tip, 1])[:2] - b.plate.at(15.5, 15.5) for q in places]
+        assert min(np.linalg.norm(c) for c in cells) > W.PLATE_STUDS / 2 * U.PITCH + W.OVER - 0.001           # it doesn't count as over the plate there
+        theirs = [work[k] for k, w in steps if w == other]
+        assert all(any(W.apart(scene, {n: q, other: x}) >= W.PLAN_GAP + W.ROOM for q in places) for x in theirs)
+
+
+def test_the_tries_start_again_without_stopping(tmp_path):
+    """Brick 8, 2026-12-28: both arms went home and started afresh, 74 s, for what the arm could do where it stood."""
+    b = crew(world(), tmp_path)[1]["left"]
+    brick, said, gone = b.turns.design[0], [], []
+    b.mends, b.anew, b.p.log, b.home = 3, 1, said.append, lambda: gone.append(1)
+    b.reseated.add(brick)
+    for _ in range(4):
+        assert not gone
+        b.count(brick, "1.4 mm too high")
+    assert b.turns.tries == {0: 1} and not b.reseated and sum("without stopping" in s for s in said) == 1
+    b.count(brick, "1.4 mm too high")
+    b.count(brick, "1.4 mm too high")
+    with pytest.raises(U.GaveUp):                                    # once, then it is given up as before
+        b.count(brick, "1.4 mm too high")
+    assert gone == [1]
+
+
+def test_a_spare_checked_on_paper_is_fetched_without_clearing_the_table(tmp_path):
+    b = crew(world(), tmp_path)[1]["left"]
+    brick, trips = b.turns.design[0], []
+    b.aside, b._at_plate, b.back = lambda: trips.append("aside"), lambda x: trips.append("turn"), lambda: trips.append("back")
+    b.claim(brick, np.array([0.4, 0.1]))                             # nobody knows (after a restart): its turn at the plate first
+    assert trips == ["turn"]                                          # stepping aside is up to alive()
+    trips.clear()
+    b.close = [np.array([0.3, 0.1])]
+    b.claim(brick, np.array([0.4, 0.1]))
+    assert not trips
+    b.claim(brick, np.array([0.305, 0.1]))                           # close to the plate
+    b.claim(brick)                                                   # to look for a lost one
+    assert trips == ["turn"] * 2
+
+
+def test_the_overhead_picture_needs_the_arm_all_the_way_home(tmp_path):
+    b = crew(world(), tmp_path)[1]["left"]
+    trips = []
+    b.aside, b.home, b.back = lambda: trips.append("aside"), lambda: trips.append("home"), lambda: trips.append("back")
+    assert b.hunt() == [] and trips == ["home", "back"]

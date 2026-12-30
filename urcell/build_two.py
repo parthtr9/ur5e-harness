@@ -1,11 +1,13 @@
 """Both arms build one design together: `python -m urcell.build_two designs/pyramid_two.yaml`.
 
-Each arm has its own loose bricks on its own side, looks at them and at the plate once at the start, and does its part of
-every brick exactly as one arm alone would (urcell.build). They overlap like this:
+Each arm has its own loose bricks on its own side. It looks at one, with whatever others the picture shows, when it is about to fetch
+one it hasn't seen; and at the plate at the start, unless that is where it was in an earlier build (recall; --survey looks anyway).
+Otherwise it does its part of every brick exactly as one arm alone would (urcell.build). They overlap like this:
 
   the arm whose turn it is carries its brick in, finds the studs, presses, and leaves
-  meanwhile the other one fetches its next brick and waits with it over its own side
-  the next one starts in as soon as the first one's hand has left the plate and its way out no longer crosses the way in
+  meanwhile the other one fetches its next brick and waits with it beside the plate, as near its place as the first one's work leaves room
+  the next one starts in as soon as the first one is on its way off the plate and what is left of that way doesn't cross the way in
+  an arm that is in the way steps aside to the nearest place that is clear, and goes home only if there is none
 
 One thread per arm. What keeps them apart, on top of the turns:
 
@@ -14,8 +16,13 @@ One thread per arm. What keeps them apart, on top of the turns:
   TwoGuard.watch         while anything moves, both arms' live positions and speeds, as with any other move
   Workspace zones        still limit each arm to its side; they are not what keeps two moving arms apart
 
-A brick that doesn't go on right is put right at once (urcell.build: finish), before anything goes on it or beside it. When all are on, the model is gone over brick by brick: is it there, the right colour, on the right studs, all
-the way down? What isn't is repaired, and everything is gone over again. A picture of every round goes to logs/. One brick is put
+A brick that went on at the first try, near the aim and to its height isn't looked at by the arm that pressed it: the next arm sees it in
+passing, before anything goes on it, and the overhead camera watches the plate (urcell.checker). --checker off: every brick is looked at.
+
+A brick that doesn't go on right is put right at once (urcell.build: finish), before anything goes on it or beside it. When all are on, the arm
+that put the last one on takes a picture or two of the model. A brick that looks doubtful there, or that no picture has shown in place since
+it was pressed, is gone over: is it there, the right colour, on the right studs, all the way down? What isn't is repaired, and everything
+is gone over again. A picture of every round goes to logs/. One brick is put
 right at most MENDS times, all together at most REPAIRS times, or once per brick of a bigger design; then both arms go home and the build ends with what is wrong.
 
 If anything else goes wrong with one arm, both stop. What each hand holds and what is built is written down after every step, so
@@ -29,7 +36,8 @@ import math
 import sys
 import threading
 import time
-from contextlib import contextmanager
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Callable, Mapping, Sequence
 
@@ -37,8 +45,9 @@ import numpy as np
 
 from . import experience
 from .arm import CAN_MOVE, ArmError, LimitError, LinkDropped, MotionError
-from .build import (ASK, BRICK, HOVER, LEVEL, PLATE_FILE, PLATE_STUDS, TIP_CLEARANCE, Brick, Builder, BuildError, GaveUp, Missing, Placed,
-                    build_start, check_design, fits, is_down, learned_offset, load_design, place_of, plate_grid, rehearse, save_plate)
+from .build import (ASK, BRICK, HOVER, LEVEL, LOOKS, PLATE_FILE, PLATE_STUDS, STRAY_CLEAR, TIP_CLEARANCE, TURNS, UNSEEN, Brick, Builder, BuildError, GaveUp, Missing, Placed,
+                    build_start, check_design, fits, is_down, learned_offset, load_design, look_fix, place_of, plate_grid, rehearse, save_plate, swap)
+from .checker import Checker, Doubt, in_view
 from .collision import PLAN_GAP, Guard, Scene, line
 from .config import REPO_ROOT
 from .geometry import inverse
@@ -55,6 +64,9 @@ PATIENCE = 90.0              # s an arm waits for the other to get out of the wa
 YIELD_AFTER = 0.5            # s an arm waiting for its turn stands in the other one's way before it goes home meanwhile
 STUCK = 3.0                  # s both wait for each other before that is an error
 GIVE_WAY = 1.0               # s before that one of them goes out of the way, if it can
+SCOOTS = 3                   # times an arm only steps aside while it does one brick; after that it goes home, so two arms can't keep dodging each other
+PARKS_TRIED = 60             # of the nearest waiting places, before it goes home
+WORTH = 0.25                 # rad nearer to its place a waiting arm has to get for a move beside the plate to be worth it
 MENDS, REPAIRS, ROUNDS = 3, 15, 4      # tries at putting one brick right, at all of them together (or one per brick of the design), and at going over the whole model
 PLATE_EXPOSURE = 23          # the overhead camera's, for seeing bricks on the plate (2026-12-25; left to itself it took 156)
 PICTURES = REPO_ROOT / "logs"
@@ -63,12 +75,17 @@ BRICK_SPOTS = {"right": ((-0.03, -0.10), (-0.10, -0.10), (-0.17, -0.10)),       
                "left": ((0.57, -0.01), (0.62, -0.04), (0.64, -0.12))}
 
 
+SURE = 0.0020                # m from the aim, at most, for a brick that dropped on to need no look: 1.6 in 9 of 10 real ones, 2.4 at worst
+
+
 def say(text: str) -> None:
     """One write per line: two threads talk."""
     sys.stdout.write(text + "\n")
     sys.stdout.flush()
 
 
+SAME_PLATE = 0.0008, math.radians(0.25), 24 * 3600     # m, rad, s: seen from above no farther than this from where it was when an arm last looked at
+# it closely, and that not longer ago, the plate is where it was then. At rest the overhead camera reads within 0.2 mm and 0.2 deg (2026-12-28)
 GENERAL = "something is wrong in general"        # then trying again by itself is no use
 
 
@@ -82,6 +99,7 @@ class Ended(Halted):
 
 class InTheWay(LimitError):
     """Both arms wait for each other, and this is the one to go out of the way."""
+    yields = True                                         # not to be waited out
 
 
 # ----------------------------------------------------------------------------------------- keeping apart
@@ -100,6 +118,7 @@ class TwoGuard(Guard):
         self._mine = threading.local()
         self._way: dict[str, np.ndarray] = {}             # the path an arm is on, or about to start
         self._blocked: dict[str, bool] = {}
+        self._wants: dict[str, np.ndarray] = {}           # the path an arm can't start on because another one is in its way
         self._yields: dict[str, tuple] = {}               # arms that can go out of the way instead of this move; the highest does
         self._news: dict[tuple, tuple] = {}
         for arm in driven:
@@ -158,8 +177,14 @@ class TwoGuard(Guard):
         super().watch(commanded)
 
     def _taken(self, now: Mapping[str, np.ndarray], but: str) -> dict[str, np.ndarray]:
-        """Where every other arm is, or will be on the path it is on."""
-        return {n: np.vstack([q, self._way[n]]) if n in self._way else np.atleast_2d(q) for n, q in now.items() if n != but}
+        """Where every other arm is, or will still be on the path it is on: what lies behind it is free again."""
+        return {n: ahead(q, self._way[n]) if n in self._way else np.atleast_2d(q) for n, q in now.items() if n != but}
+
+    def heading(self, name: str) -> np.ndarray:
+        """Where that arm's move ends, or where it stands."""
+        with self._lock:
+            way = self._way.get(name)
+        return self.look(name)[0] if way is None else way[-1]
 
     def check_paths(self, paths: Mapping[str, np.ndarray]) -> None:
         """Before a move. Waits while the other arm is in the way; then the path is this arm's until the move ends."""
@@ -181,7 +206,7 @@ class TwoGuard(Guard):
                     if near is None:
                         self._way[name] = path
                         return
-                    self._blocked[name] = True
+                    self._blocked[name], self._wants[name] = True, path
                     both = all(self._blocked.get(n) for n in self.driven) and not self._way
                 stuck = (stuck or time.monotonic()) if both else None
                 if stuck and time.monotonic() - stuck > STUCK:
@@ -197,15 +222,19 @@ class TwoGuard(Guard):
                 self.sleep(0.05)
         finally:
             self._blocked[name] = False
+            self._wants.pop(name, None)
 
     @contextmanager
     def can_yield(self, name: str, rank: tuple):
         """In here a move that ends in both arms waiting for each other raises InTheWay for the arm with the higher rank."""
-        self._yields[name] = rank
+        before, self._yields[name] = self._yields.get(name), rank
         try:
             yield
         finally:
-            self._yields.pop(name, None)
+            if before is None:
+                self._yields.pop(name, None)
+            else:
+                self._yields[name] = before
 
     def crossing(self, name: str, path: np.ndarray) -> str | None:
         """What this path would come too near to, the other arm where it is now or on the path it is on. For choosing a way: check_paths
@@ -217,6 +246,11 @@ class TwoGuard(Guard):
         with self._lock:
             near = self.scene.trouble({name: np.atleast_2d(path), **self._taken(now, name)}, self.plan_gap + 0.005)
         return None if near is None else str(near)
+
+    def bars(self, name: str, q: np.ndarray) -> bool:
+        """Would this arm, standing there, be in the way of a move another one is waiting to start?"""
+        want = {n: p for n, p in list(self._wants.items()) if n != name}
+        return bool(want) and self.scene.trouble({name: np.atleast_2d(q), **want}, self.plan_gap + 0.005, every=True, slack=-1.0) is not None
 
     def blocks(self, name: str) -> bool:
         """Is another arm waiting to start a move because something is in its way?"""
@@ -232,6 +266,12 @@ class TwoGuard(Guard):
                 self.sleep(0.1)
 
 
+def ahead(q: np.ndarray, way: np.ndarray) -> np.ndarray:
+    """An arm at q on that path: q, and what of the path is still before it."""
+    far = np.abs(way - q).max(1)
+    return np.vstack([q, way[int(np.flatnonzero(far <= far.min() + 1e-6)[0]):]])
+
+
 # ----------------------------------------------------------------------------------------- whose turn
 
 
@@ -245,9 +285,50 @@ class Turns:
         self.tries = {} if tries is None else tries
         self.mending = False                              # then the other arm's patience doesn't run out
         self.ended = ""                                   # why one arm gave up
+        self.looked_over = False                          # the finished model, by the arm that put the last brick on
         self.design, self.done, self.doing, self.guard, self.over, self.names = design, done, doing, guard, over, names
         self.cond = threading.Condition()
         self.plate: str | None = None                     # whose hand may be over the plate
+        self.queue: dict[str, int | None] = {}            # who waits for its turn, for which brick
+        self.whose: dict[int, str] = {}                   # which arm places each brick
+        self.work: dict[int, np.ndarray] = {}             # on paper: the joints over and at each brick's place, every way the hand can be
+        self.exits: dict[int, np.ndarray] = {}            # and on the way from there to that arm's next loose brick
+        self.target: dict[str, np.ndarray] = {}           # the same for the brick an arm has in hand, the way it really holds it
+
+    def share(self, old: "Turns") -> "Turns":
+        """The same places on paper, for another round."""
+        self.work, self.exits, self.whose = old.work, old.exits, old.whose
+        return self
+
+    def free(self, name: str, brick: int | None = None) -> bool:
+        """Could this arm go over the plate right now?"""
+        return self.plate in (None, name) and not self._before(brick) and self._others_off(name)
+
+    def _before(self, brick: int | None) -> list[int]:
+        return [k for k in self.doing if brick is not None and k < brick and k not in self.done]
+
+    def keeps_waiting(self, name: str, brick: int) -> bool:
+        """Does another arm stand ready with a brick that waits for nothing but this one?"""
+        return any(n != name and k is not None and k not in self.done and set(self._before(k)) <= {brick} for n, k in list(self.queue.items()))
+
+    def others_work(self, name: str) -> list[tuple[str, np.ndarray, np.ndarray | None]]:
+        """For each other arm: where it stands while it does its brick, and on its way out after that; as far as that is known."""
+        out = []
+        for n in self.names:
+            k = next((k for k in self.doing if k not in self.done and self.whose.get(k) == n), None)
+            at = self.target.get(n, self.work.get(k))
+            if n != name and at is not None:
+                out.append((n, at, self.exits.get(k)))
+        return out
+
+    def in_the_way(self, name: str) -> bool:
+        """Does another arm wait for the plate only because this one, itself waiting, has its hand over it?"""
+        if self.plate not in (None, *(n for n in self.names if n != name)):
+            return False                                  # it is this one's turn
+        try:
+            return any(n != name and not self._before(k) and self.over(name) for n, k in list(self.queue.items()))
+        except LinkDropped:
+            return False
 
     def _others_off(self, name: str) -> bool:
         try:
@@ -257,6 +338,13 @@ class Turns:
 
     def enter(self, name: str, brick: int | None = None, alive: Callable[[], None] = lambda: None) -> None:
         """Wait until this arm may go over the plate; with brick, until everything before it is on."""
+        self.queue[name] = brick
+        try:
+            self._enter(name, brick, alive)
+        finally:
+            self.queue.pop(name, None)
+
+    def _enter(self, name: str, brick: int | None, alive: Callable[[], None]) -> None:
         t0 = time.monotonic()
         while True:
             self.guard.check_halt()
@@ -266,8 +354,7 @@ class Turns:
             if self.mending:
                 t0 = time.monotonic()
             with self.cond:
-                before = [k for k in self.doing if brick is not None and k < brick and k not in self.done]
-                if not before and self.plate in (None, name) and self._others_off(name):
+                if self.free(name, brick):
                     self.plate = name
                     return
                 self.cond.wait(0.03)
@@ -319,10 +406,13 @@ class TurnBuilder(Builder):
     turns: Turns
     order: dict[Brick, int]
     tight: list[np.ndarray] = ()                          # loose bricks (table xy) it can't fetch while the other arm is at the plate
-    aside: Callable[[], None] = staticmethod(lambda: None)          # out of the other arm's way
-    back: Callable[[], None] = staticmethod(lambda: None)           # to where its paths are planned from
+    parks: list[np.ndarray] = ()                          # joints: places beside the plate and over its own bricks where it can wait
+    home: Callable[[], None] = staticmethod(lambda: None)           # all the way: out of the overhead camera's view too
+    back: Callable[[], None] = staticmethod(lambda: None)           # from home to where its paths are planned from
     _since: float | None = None                           # when it began to stand in the other arm's way
-    _away: bool = False
+    _away: bool = False                                   # at home, waiting: it has to come back before it can go on
+    _scoots: int = 0                                      # how often it stepped aside for this brick
+    _goal: np.ndarray | None = None                       # joints it goes to next, if known
 
     keep: Callable[[], None] = staticmethod(lambda: None)           # writes the notes
     from_above: Callable[[], list[Seen]] = staticmethod(lambda: [])  # loose bricks nobody knew of, by the overhead camera
@@ -338,7 +428,7 @@ class TurnBuilder(Builder):
 
     def hunt(self) -> list[Seen]:
         self.p.log("  looking for it on the table from above")
-        self.aside()                                      # out of the overhead camera's view
+        self.home()                                       # out of the overhead camera's view
         found = self.from_above()
         self.back()
         return found
@@ -355,9 +445,18 @@ class TurnBuilder(Builder):
 
     def count(self, brick: Brick, why: str) -> None:
         k, tries = self.order[brick], self.turns.tries
-        self.turns.mending = True
+        self.turns.mending, self.trusted = True, False
         n = self.tries[brick] = tries[k] = tries.get(k, 0) + 1
         self.keep()
+        if n > self.mends and self.anew > 0 and sum(tries.values()) <= max(REPAIRS, len(self.turns.design)):
+            # What the second start did for brick 8, without both arms going home, the pause and the start-up (74 s, 2026-12-28).
+            self.anew -= 1
+            n = self.tries[brick] = tries[k] = 1
+            self.learned = np.zeros(2)
+            self.reseated.discard(brick)
+            self.reaimed.discard(brick)
+            self.keep()
+            self.p.log(f"  brick {k + 1}: put right {self.mends} times already; once more from the beginning, without stopping")
         if n > self.mends:
             self.give_up(brick, f"{why}. It was put right {self.mends} times already")
         most = max(REPAIRS, len(self.turns.design))       # the real house took 6 for its last 11 bricks: 15 would end a whole one
@@ -370,47 +469,168 @@ class TurnBuilder(Builder):
         text = f"brick {self.order[brick] + 1}: {why}"
         self.p.log(f"  giving up on {text}")
         self.rise()
-        self.aside()
+        self.home()
         self.turns.ended = text
         self.turns.leave(self.p.arm.name)
         raise GaveUp(text)
 
+    close: list[np.ndarray] | None = None                 # loose bricks (table xy) that are fetched only while the other arm is away; None: nobody checked
+    anew: int = 0                                         # so many times a brick gets its tries again right here, instead of a second start
     _for: Brick | None = None                             # the brick it is busy with
+    above: tuple[float, float] | None = None              # Cell.plate_shift in this run
+
+    def aside(self) -> None:
+        """Out of the other arm's way: only as far as it takes, and home if there is no such place or it had to do so SCOOTS times for this
+        brick. _away tells afterwards whether it is at home, and so has to come back() before it goes on."""
+        while self._scoots < SCOOTS:
+            self._scoots += 1
+            try:
+                if not self.scoot():
+                    break
+                self._away = False
+                return
+            except LimitError as e:                       # the other one set off meanwhile: from how things are now, once more
+                self.p.log(f"  not there: {e}")
+        self.home()
+        self._away = True
+
+    def scoot(self, worth: float | None = None) -> bool:
+        """To the nearest of its waiting places that is clear of the other arm: of its work at the plate and its way out, of the path it is on
+        and of the one it is waiting to start. worth: only if that brings it so much (rad) nearer to _goal. False: there is none."""
+        arm, guard = self.p.arm, self.turns.guard
+        q, goal = arm.joints(), self._goal
+        def far(a, b): return float(np.abs(a - b).max())
+        ways = [(far(q, p) + (0.0 if goal is None else far(p, goal)), i) for i, p in enumerate(self.parks) if far(q, p) > 0.05
+                and (worth is None or goal is not None and far(p, goal) < far(q, goal) - worth)]
+        others = self.turns.others_work(arm.name)
+        for out in (True, False):                         # clear of the other one's way out too, if there is such a place
+            if not out and all(x is None for _, _, x in others):
+                break
+            for _, i in sorted(ways)[:PARKS_TRIED]:
+                p = self.parks[i]
+                if any(apart(guard.scene, {arm.name: p, n: at if x is None or not out else np.vstack([at, x])}) < PLAN_GAP + ROOM for n, at, x in others):
+                    continue
+                if guard.bars(arm.name, p) or self.p.ws.problem(q, p) or guard.crossing(arm.name, line(q, p)):
+                    continue
+                with guard.can_yield(arm.name, (True, arm.name)):           # never worth holding up the other one
+                    self.p._again(lambda: arm.move_joints(p, self.p.v))
+                return True
+            if worth is not None:                         # only to save time: never at the price of being in the way
+                break
+        return False
 
     def make_way(self) -> None:
-        """Out of the other arm's way, and back once the plate is this one's."""
+        """Out of the other arm's way, and on from there once the plate is this one's."""
         self.rise()
+        self._away = True
         self.aside()
         if self._for is None:                             # still looking round: look_round gives the plate back
-            self._since, self._away = None, True          # home already
+            self._since = None
             self._enter(self.p.arm.name, None)
-            self._away = False
+            self._return()
         else:
             self._at_plate(self._for)
-        self.back()
 
-    def claim(self, brick: Brick) -> None:
-        if self.turns.plate != self.p.arm.name:           # nobody checked on paper whether the arms fit there together
-            self.aside()
-            self._at_plate(brick)
+    def _return(self) -> None:
+        if self._away:
+            self._away = False
             self.back()
 
+    def claim(self, brick: Brick, at=None) -> None:
+        if at is not None and self.close is not None and all(np.linalg.norm(at - t) >= 0.02 for t in self.close):
+            return                                        # checked on paper at the start: it can be fetched at any time
+        if self.turns.plate != self.p.arm.name:           # nobody checked on paper whether the arms fit there together
+            self._at_plate(brick)                         # if they don't, alive() makes way
+
     def place(self, brick: Brick, loose: Loose) -> Placed:
-        self._for = brick
-        if not any(np.linalg.norm(t - loose.center) < 0.02 for t in self.tight):
-            return super().place(brick, loose)
-        self.p.log("  the next brick is close to the plate: fetching it once the other arm is away")
-        self.aside()                                      # waiting over it, or over the plate, would block the other arm
-        self._at_plate(brick)
-        self.back()
-        return super().place(brick, loose)                # by way of put, which finds that it is its turn already
+        self._for, self._scoots, self._goal = brick, 0, None
+        if any(np.linalg.norm(t - loose.center) < 0.02 for t in self.tight) and not self.turns.free(self.p.arm.name, self.order[brick]):
+            self.p.log("  the next brick is close to the plate: fetching it once the other arm is away")
+            self._goal = next((q for q in hovers(self, loose.center, TIP_CLEARANCE) if q is not None), None)
+            self._away = True
+            self.aside()                                  # waiting over it, or over the plate, would block the other arm
+            self._at_plate(brick)
+        return super().place(brick, self.close_up(loose))                # by way of put, which finds that it is its turn already
+
+    close_up: Callable[[Loose], Loose] = staticmethod(lambda loose: loose)         # a brick only seen from above is looked at first
+    trusting: bool = False                                # the plate's place is from an earlier run, and no brick has gone on there yet
+    new_grid: Callable[[], None] = staticmethod(lambda: None)       # writes down that the plate was looked at again
+
+    def see_more(self, loose: list[Loose]) -> list[Loose]:
+        """The first of these not seen close up yet, now, and whatever else the picture shows of them. If it can't be seen there, a spare of its
+        kind; and if there is none, as it was: gripping will tell, and that is put right like any brick that isn't there."""
+        want = [i for i, x in enumerate(loose) if x.match == UNSEEN]
+        if not want:
+            return loose
+        first, t = loose[want[0]], time.perf_counter()
+        spare = [s.xy for s in self.spares if (s.colour, tuple(s.studs)) == (first.colour, first.studs)]
+        try:
+            got = self.look_all([loose[i].center for i in want], spare, None)
+        except (VisionError, LimitError, BuildError) as e:
+            self.p.log(f"  {e}")
+            return loose
+        out = list(loose)
+        for i, x in zip(want, got):
+            if x.match != UNSEEN:
+                out[i] = x
+                self.seen = [Seen(x.center, x.colour, x.yaw, x.studs) if np.linalg.norm(s.xy - loose[i].center) < 0.012 else s for s in self.seen]
+        self.spares = [s for s in self.spares if np.linalg.norm(s.xy - out[want[0]].center) > 0.012]
+        self.p.log(f"  looked at {sum(x.match != UNSEEN for x in got)} more loose bricks, {time.perf_counter() - t:.1f} s")
+        return out
+
+    def set_down(self, brick: Brick) -> Loose:
+        """If the very first brick doesn't go on, the plate may have moved since the run it is known from."""
+        spot = super().set_down(brick)
+        if self.trusting:
+            self.trusting = self.felt = False
+            self.p.log("  the plate may not be where it was: looking at it")
+            turn, dist, _ = self.one_view(brick, [])
+            Builder.survey(self, brick.middle, turn, dist, brick.touch(self.built), brick.layer, brick.turn)          # it has the plate
+            self.new_grid()
+        return spot
+
+    def overlook(self, ks: list[int]) -> dict[int, bool]:
+        """One or two pictures of the finished model: which of these bricks they show, and whether it is plainly where it belongs."""
+        design, out = self.turns.design, {}
+        self.built = [design[i] for i in sorted(self.turns.done)]
+        at, top = {k: self.grid.at(*design[k].middle) for k in ks}, {k: self.plate_z + design[k].layer * BRICK for k in ks}
+        lift = self.plate_z + BRICK * (1 + max((b.layer for b in self.built), default=0))
+        for _ in range(2):
+            left, ways = [k for k in ks if k not in out], []
+            for k in left[:4]:
+                for d in LOOKS:
+                    for t in TURNS:
+                        for spot in self.off_centre(at[k], t):
+                            options = [self.shifted(T, z=lift) for T in self.views(spot, self.plate.yaw, t, d)]
+                            T = inverse(self.p.cal.T_base_table) @ options[0] @ self.p.cal.T_flange_cam
+                            ways.append((sum(self.in_picture(at[j], T, top[j] + BRICK) is not None for j in left), options))
+            for shown, options in sorted(ways, key=lambda w: -w[0]):
+                if shown and self.reachable(options):
+                    break
+            else:
+                break
+            try:
+                self.p.joint_move(options, "Look at the finished model")
+            except LimitError:
+                break
+            self.seen_on = self._picture()
+            for k in left:
+                if self.in_picture(at[k], self.seen_on[1], top[k] + BRICK) is None:
+                    continue
+                try:
+                    self.sure = True
+                    b = self.judge_on(design[k], at[k], top[k])
+                    out[k] = bool(self.sure and not self.off(design[k], b) and not self.other_colour(design[k], b))
+                except VisionError:
+                    out[k] = False
+        return out
 
     def alive(self) -> None:
         """A waiting arm that was stopped at the pendant must stop the other one too."""
         mode = self.p.arm.safety_mode()
         if mode not in CAN_MOVE:
             raise MotionError(f"{self.p.arm.name} was stopped while it waited: {mode}")
-        if self._away or not self.turns.guard.blocks(self.p.arm.name):
+        if self._away or not (self.turns.guard.blocks(self.p.arm.name) or self.turns.in_the_way(self.p.arm.name)):
             self._since = None
             return
         self._since = self._since or time.monotonic()
@@ -419,6 +639,7 @@ class TurnBuilder(Builder):
             self._away = True
             try:
                 self.aside()
+                self._since = None
             except LimitError as e:                       # not from here, not now: the other one's move may have changed that in a moment
                 self.p.log(f"  can't yet: {e}")
                 self._away, self._since = False, time.monotonic() + 1.0
@@ -429,30 +650,149 @@ class TurnBuilder(Builder):
         except Ended:                                     # home, and out of the way of whoever puts it right
             if not self._away:
                 self.rise()
-                self.aside()
+                self.home()
             raise
 
     def _at_plate(self, brick: Brick) -> tuple[str, int]:
         name, k = self.p.arm.name, self.order[brick]
         t = time.perf_counter()
-        self._since, self._away = None, False
+        self._since = None
         self._enter(name, k)
-        if self._away:
-            self._away = False
-            self.back()
+        self._return()
         self.built = [self.turns.design[i] for i in sorted(self.turns.done) if i != k]        # the other arm's too
         self.lap(None)
         self.laps["wait"] = time.perf_counter() - t
         return name, k
 
+    # what the other pair of eyes says (urcell.checker)
+
+    checker: Checker | None = None
+    trusted = False                                       # has a look shown, since the last trouble, that this arm's bricks land where they are aimed?
+
+    def proven(self, brick: Brick, error: float, found: np.ndarray, ends: bool) -> bool:
+        """On at the first try, close to the aim, at its height, and the bricks before it were right. In 117 looks at bricks that were at their
+        height (real log, to 2026-12-28) not one was wrong; twice the camera was, and a good brick was pulled out. So no look, 3.5 s
+        each: the next arm sees it in passing, before anything goes on it. Without a checker: a look, as ever."""
+        sure = (self.checker is not None and self.checker.alive() and self.trusted and not ends and not self._pressed and brick.colour is not None
+                and not self.tries.get(brick) and abs(error) <= LEVEL and np.linalg.norm(found) <= SURE)
+        if sure:
+            self.checker.unseen.add(self.order[brick])
+        return sure
+
+    def check(self, brick: Brick) -> bool:
+        seen = super().check(brick)
+        self.trusted = self.trusted or seen
+        return seen
+
+    def glance(self) -> Callable[[float], list] | None:
+        """One picture from here, over the place of the next brick, for the bricks nobody has looked at yet. None: there are none in view."""
+        c = self.checker
+        if c is None or not c.unseen or not c.alive():
+            return None
+        design, done = self.turns.design, set(self.turns.done)
+        c.unseen &= set(on_top(design, done))             # too late for those something is on by now
+        T, items = inverse(self.p.cal.T_base_table) @ self.p.flange() @ self.p.cal.T_flange_cam, []
+        for k in sorted(c.unseen):
+            b, under = design[k], self.plate_z + design[k].layer * BRICK
+            at, yaw = self.grid.at(*b.middle), self.grid.yaw + b.turn
+            if b.colour and in_view(self.p.cal.optics, T, at, yaw, b.size, under + BRICK):
+                items.append(dict(number=k, want=at.tolist(), under=float(under), size=list(b.size), colour=b.colour, yaw=float(yaw),
+                                  others=[(self.grid.at(*o.middle).tolist(), float(self.grid.yaw + o.turn), list(o.size), float(self.plate_z + o.layer * BRICK))
+                                          for i, o in enumerate(design) if i in done and i != k]))
+        if not items:
+            return None
+        self.p.sleep(0.15)
+        try:
+            image = self.p.camera.frame()
+        except VisionError as e:                          # no reason to stop: they were all the way down
+            self.p.log(f"  no look in passing: {e}")
+            return None
+        return c.near(image, self.p.cal.optics, T, items)
+
+    def look_into(self, T_place: np.ndarray) -> bool:
+        """Something may be wrong with what is built: a proper look before this arm's brick goes on. True: it moved for that and is back."""
+        if self.checker is None or not self.checker.doubts():
+            return False
+        self.rise()
+        while doubts := self.checker.doubts():            # asked anew each time: some may not count any more
+            key, d = doubts[0]
+            self.p.log("  looking into it: " + ("something may lie on the plate" if d.brick < 0 else f"brick {d.brick + 1} may be on the wrong studs"))
+            self.checker.settle(key, nothing=self.settle_doubt(d) is False)
+        self.ready([self.shifted(T_place, z=HOVER)], "Back over the target with the brick")
+        return True
+
+    def settle_doubt(self, d: Doubt) -> bool | None:
+        """Returns if all is well (False: there was nothing to it) or nobody can tell; a brick that is down on the wrong studs is for a person: nobody pulls at it."""
+        if d.brick < 0:
+            return self.stray_there(d)
+        b = self.turns.design[d.brick]
+        if d.brick not in on_top(self.turns.design, self.turns.done):
+            return
+        try:
+            at = self.look_on(b, 2)
+        except (VisionError, LimitError) as e:
+            self.p.log(f"  the camera can't tell ({e}); its height was right")
+            return
+        wrong = self.off(b, at)
+        if wrong and self.sure and not self.between_studs(b, at):
+            self.give_up(b, f"{ASK}: {wrong}, and it is pressed on. Put it on its own studs by hand, then start again")
+        self.p.log("  it is where it should be" if not wrong else f"  the camera says {wrong}, but isn't sure; its height was right")
+        return None if wrong else False
+
+    def stray_there(self, d: Doubt) -> bool | None:
+        """False: nothing lies there."""
+        g, spot, pictures = self.grid, self.grid.at(*d.at), []
+        lift = self.plate_z + BRICK * max([1, *(o.layer + 1 for o in self.built)])
+        for far, t in ((far, t) for far in LOOKS for t in TURNS):
+            ways = [self.shifted(T, z=lift) for T in self.views(spot, self.plate.yaw, t, far)]
+            if self.p.ws is None or self.reachable(ways):
+                try:
+                    self.p.joint_move(ways, "Look at the plate")
+                    pictures.append(self._picture())
+                except (LimitError, VisionError):
+                    continue
+                if len(pictures) == 2:
+                    break
+        there = [f for f in (self.see_strays(self._for, pictures)[0] if pictures else []) if np.linalg.norm(f - spot) < 0.03]
+        if not there:
+            self.p.log("  nothing lies there")
+            return False if pictures else None
+        c, s, o = math.cos(g.yaw), math.sin(g.yaw), there[0] - g.origin
+        self.strays.append([round(float(c * o[0] + s * o[1]) / PITCH, 2), round(float(-s * o[0] + c * o[1]) / PITCH, 2)])
+        self.p.log("  something does lie there: it stays, and nothing goes near it")
+        if any(b.layer * BRICK < 0.018 and np.linalg.norm(g.at(*b.middle) - there[0]) < STRAY_CLEAR for b in self.to_come(self._for)):
+            self.give_up(self._for, f"{ASK}: something lies on the plate where the hand has to go. Take it off")
+
+    def search(self, T_place: np.ndarray, expect: float) -> tuple[np.ndarray, float, np.ndarray]:
+        """As ever, but nothing goes on or beside a brick while there is a doubt about it."""
+        self.look_into(T_place)
+        said = self.glance()
+        out = super().search(T_place, expect)
+        if said is not None:
+            said(3.0)                                     # long since there, as a rule: the search takes 2 to 15 s
+        return super().search(T_place, expect) if self.look_into(T_place) else out
+
     def put(self, brick: Brick, T_place: np.ndarray) -> Placed:
+        name, k = self.p.arm.name, self.order[brick]
+        self._goal = q = self.hover(T_place) if self.parks else None
+        if q is not None:
+            try:
+                self.turns.target[name] = straight_down(self, q, HOVER)
+            except LimitError:
+                pass
+            if not self.turns.free(name, k) and self.height() > 0.9 * HOVER:
+                try:
+                    self.scoot(WORTH)                     # waits beside the plate, near its place, rather than where the brick lay
+                except LimitError as e:
+                    self.p.log(f"  waiting where it is: {e}")
         at = self._at_plate(brick)
         out = super().put(brick, T_place)
+        self.turns.target.pop(name, None)
         self.turns.leave(*at)
         return out
 
     def go_on(self, brick: Brick, hand, loose: Loose | None = None) -> Placed:
-        self._for = brick
+        self._for, self._scoots, self._goal = brick, 0, None
         if hand[0] == "held" and (loose is not None or self.has_brick(self.p.gripper.state())):
             return super().go_on(brick, hand, loose)      # by way of put
         at = self._at_plate(brick)
@@ -462,16 +802,29 @@ class TurnBuilder(Builder):
         return out
 
     def survey(self, *a, **kw) -> None:
-        self._since, self._away = None, False
+        self._since = None
         self._enter(self.p.arm.name, None)
-        if self._away:                                    # it went home meanwhile, and from up there no look can be planned
-            self._away = False
-            self.back()
-        super().survey(*a, **kw)
+        self._return()                                    # if it went home meanwhile: from up there no look can be planned
+        for left in (2, 1, 0):
+            try:                                          # its straight lines give way too, not only its joint moves: the other arm may be lifting a brick
+                with self.turns.guard.can_yield(self.p.arm.name, (True, self.p.arm.name)) if left else nullcontext():
+                    super().survey(*a, **kw)
+                break
+            except InTheWay as e:
+                self.p.log(f"  {e}: making way")
+                self.make_way()
+                self._enter(self.p.arm.name, None)
+                self._return()
         self.turns.leave(self.p.arm.name)
 
     def look_round(self, first: Brick, roughs: list[np.ndarray], spare: list[np.ndarray] = ()) -> list[Loose]:
-        """The arm that places the first brick looks at the plate first, the other one at its bricks: at the same time."""
+        """The arm that places the first brick looks at the plate first, the other one at its bricks: at the same time.
+        If the plate's place is known (trusting), neither looks at it."""
+        if self.trusting:
+            self.turn, dist, same = self.one_view(first, roughs)
+            loose = self.look_all(roughs, spare, dist if same else None)
+            self.turns.leave(self.p.arm.name)             # it has the plate if it had to make way
+            return loose
         if not self.turns.doing or self.order[first] == self.turns.doing[0]:
             loose = super().look_round(first, roughs, spare)
             self.turns.leave(self.p.arm.name)             # it has the plate if it had to make way
@@ -479,7 +832,7 @@ class TurnBuilder(Builder):
         self.turn, dist, same = self.one_view(first, roughs)
         turn, loose = self.turn, self.look_all(roughs, spare, dist if same else None)
         self.turns.leave(self.p.arm.name)
-        if first.layer:                                   # it will feel the bricks below: they have to be on first
+        if first.layer and not self.felt:                 # it will feel the bricks below: they have to be on first
             self._at_plate(first)
         self.survey(first.middle, turn, dist, first.touch(self.built), first.layer, first.turn)
         return loose
@@ -502,6 +855,7 @@ class TwoNotes:
         self.known: dict[str, str] = {}                   # by place: "empty", also "looked" for on the plate, or "searched": it lies there for good
         self.strays: list[list[float]] = []               # studs (col, row) where bricks lie that can't be picked up
         self.redo: set[int] = set()                       # on the plate, but found wrong when the model was gone over
+        self.proven: set[int] = set()                     # seen in their places after they were pressed; not kept on disk: a new run looks for itself
         # name -> grid, plate_z, loose: the bricks for what is still to do, in order; hand: (state, flange pose, brick) or None;
         # used: that brick is no longer among the loose ones; from: where each brick was fetched; spare: seen from above only
         self.arms: dict[str, dict] = {}
@@ -542,7 +896,7 @@ class TwoNotes:
             new = self.path.with_suffix(".new")
             new.write_text(json.dumps(dict(key=self.key, time=time.time(), done=sorted(self.done), goal=self.goal, tries=self.tries,
                                            redo=sorted(self.redo), known=dict(self.known), strays=list(self.strays), arms=arms)), encoding="utf-8")
-            new.replace(self.path)
+            swap(new, self.path)
 
     def forget(self) -> None:
         self.path.unlink(missing_ok=True)
@@ -616,9 +970,30 @@ def work(b: TurnBuilder, mine: list[int], roughs: list[np.ndarray] | None, notes
         spares = [b.spot(s) for s in spare if all(np.linalg.norm(x.center - s) > 0.03 for x in loose)]
         notes.arms[name] = {**dict(grid=b.grid, plate_z=b.plate_z, loose=loose, hand=None, used=False, spare=spares), "from": {}}
         notes.save()
-        learned(name, felt=float(b.plate_z))
-        log(f"{name}: seen the plate and {len(loose)} bricks")
+        if not b.trusting:
+            if not b.felt:
+                learned(name, felt=float(b.plate_z))
+            learned(name, seen=remembered(b))
+        seen = sum(x.match != UNSEEN for x in loose)
+        log(f"{name}: " + ("" if b.trusting else "seen the plate and ") + f"{seen} bricks" + (f", {len(loose) - seen} to look at later" if seen < len(loose) else ""))
     me = settle(b, notes)
+
+    def new_grid():
+        me.update(grid=b.grid, plate_z=b.plate_z)
+        notes.save()
+        learned(name, felt=float(b.plate_z))
+        learned(name, seen=remembered(b))
+
+    def close_up(loose):
+        if loose.match != UNSEEN or not any(x is loose for x in me["loose"]):
+            return loose
+        i = next(i for i, x in enumerate(me["loose"]) if x is loose)
+        me["loose"][i:] = b.see_more(me["loose"][i:])
+        me["spare"] = list(b.spares)
+        me["from"][mine_now[0]] = me["loose"][i]
+        notes.save()
+        return me["loose"][i]
+    b.new_grid, b.close_up, mine_now = new_grid, close_up, [None]
     for k in mine:
         def note(state, T, k=k):
             if state in ("let go", "astray") and not me["used"]:
@@ -652,11 +1027,44 @@ def work(b: TurnBuilder, mine: list[int], roughs: list[np.ndarray] | None, notes
         if me["hand"]:
             r = b.go_on(design[k], me["hand"][:2], None if me["used"] else me["loose"][0])
         else:
-            me["from"][k] = me["loose"][0]
+            me["from"][k], mine_now[0] = me["loose"][0], k
             r = b.place(design[k], me["loose"][0])
         learned(name, learned=b.learned.tolist())
+        b.trusting = False                                # it is where it was: a brick has gone on
+        (notes.proven.add if design[k] in b.proved else notes.proven.discard)(k)
         log(f"BRICK {k + 1} IS ON ({name}): top {r.height_error * 1000:+.1f} mm, {time.perf_counter() - t:.0f} s ("
             + ", ".join(f"{a} {v:.1f}" for a, v in b.laps.items()) + ")")
+
+
+def remembered(b: TurnBuilder) -> dict:
+    """What this arm saw of the plate, for later runs, with what it depends on. b.above: how the overhead camera saw the plate then."""
+    g = b.grid
+    return dict(origin=[float(x) for x in g.origin], yaw=float(g.yaw), studs=int(g.studs), spread=float(g.spread), size=float(g.size),
+                plate_z=float(b.plate_z), time=time.time(), above=None if b.above is None else [float(x) for x in b.above], key=arm_key(b))
+
+
+def arm_key(b: Builder) -> list:
+    """The calibration, and what is known of its camera's errors: with others, what the arm saw of the plate means something else."""
+    c = b.p.cal
+    return json.loads(json.dumps([np.round(np.asarray(m, float), 9).tolist() for m in (c.T_base_table, c.T_flange_cam, c.tip, *(b.fix or ()))]))
+
+
+def recall(b: TurnBuilder, above, path: Path | None = None) -> str | None:
+    """Take the plate's place, or at least its height, from an earlier run. What was taken, in words."""
+    b.above = above
+    try:
+        d = json.loads((path or PLATE_FILE).read_text(encoding="utf-8"))["seen"][b.p.arm.name]
+        old = time.time() - d["time"]
+        if d["key"] != arm_key(b) or old < 0:
+            return None
+        b.felt, b.plate_z = True, d["plate_z"]            # nothing but a new calibration changes that
+        if (above is None or d["above"] is None or abs(above[0] - d["above"][0]) > SAME_PLATE[0]
+                or abs(above[1] - d["above"][1]) > SAME_PLATE[1] or old > SAME_PLATE[2]):
+            return "the height of the plate's studs"
+        b.grid, b.trusting = Grid(np.array(d["origin"]), d["yaw"], d["studs"], d["spread"], d["size"]), True
+        return f"the plate's place: it hasn't moved since {time.strftime('%d %b %H:%M', time.localtime(d['time']))}"
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
 
 
 def settle(b: TurnBuilder, notes: TwoNotes) -> dict:
@@ -877,12 +1285,33 @@ def T_table_bench(cal) -> np.ndarray:
 
 def apart(scene: Scene, paths: Mapping[str, np.ndarray]) -> float:
     """The smallest gap over every combination of positions, not counting an arm against itself."""
-    g, _, own = scene.gaps(paths, every=True)
-    return float(g[:, ~own].min())
+    return scene.closest(paths)
+
+
+class Crowded(LimitError):
+    """That arm can't fetch its brick there, or wait over it, while the other one does the brick before."""
+
+    def __init__(self, text: str, arm: str, spot):
+        super().__init__(text)
+        self.arm, self.spot = arm, np.asarray(spot, float)
+
+
+def plan_together(builders: Mapping[str, Builder], scene: Scene, design: list[Brick], steps: list[tuple[int, str]],
+                  loose: Mapping[str, list], first: dict | None = None) -> dict[str, float]:
+    """check_together, and every loose brick that is in the way at its own turn goes on its arm's list `tight`: that one is fetched only
+    once the other arm is off the plate. Until 2026-12-29 one such brick made all of those near the plate wait, 14 of the house's 30."""
+    first = {} if first is None else first
+    for b in builders.values():
+        b.tight = []
+    while True:
+        try:
+            return check_together(builders, scene, design, steps, loose, first=first)
+        except Crowded as e:
+            builders[e.arm].tight.append(e.spot)
 
 
 def check_together(builders: Mapping[str, Builder], scene: Scene, design: list[Brick], steps: list[tuple[int, str]],
-                   loose: Mapping[str, list], gap: float = PLAN_GAP + ROOM) -> dict[str, float]:
+                   loose: Mapping[str, list], gap: float = PLAN_GAP + ROOM, first: dict | None = None) -> dict[str, float]:
     """The other arm must be able to fetch and to stand waiting over its next brick while this one works at the plate, or
     they would wait for each other for ever. steps: (brick, arm) in order; loose: per arm, None for one it already holds.
     Returns the smallest gaps found, m."""
@@ -890,14 +1319,23 @@ def check_together(builders: Mapping[str, Builder], scene: Scene, design: list[B
     left, spot = {n: list(x) for n, x in loose.items()}, {}
     for k, name in steps:                                 # which loose brick goes where
         spot[k] = left[name].pop(0) if left[name] else None
-    first = {}                                            # the way each brick will be done if nothing comes between
+    first = {} if first is None else first                # the way each brick will be done if nothing comes between
     for k, name in steps:
-        if spot[k] is not None:
+        if spot[k] is not None and k not in first:
             plans = builders[name].plans(design[k], spot[k])
             if not plans:
                 raise LimitError(f"{name} can't take the loose brick meant for brick {k + 1} and set it down")
             first[k] = plans[0]
     def tight(k, name): return any(np.linalg.norm(t - spot[k]) < 0.02 for t in getattr(builders[name], "tight", ()))
+    for k, name in steps[:1]:                             # the other arm looks at the plate meanwhile (rehearsal, 2026-12-29: they blocked each other)
+        for j in meanwhile(steps, k):
+            other = dict(steps)[j]
+            if spot[k] is None or spot[j] is None or tight(k, name):
+                continue
+            g = apart(scene, {name: straight_down(builders[name], first[k].q_grip, HOVER), other: straight_down(builders[other], first[j].q_place, HOVER)})
+            if g < gap:
+                raise Crowded(f"{name} can't fetch its first brick while {other} looks at the plate: only {g * 1000:.0f} mm apart. "
+                              "Move that brick farther from the plate", name, spot[k])
     for i, (k, name) in enumerate(steps):
         nxt = next(((j, o) for j, o in steps[i + 1:] if o != name), None)
         if nxt is None or spot[nxt[0]] is None or spot[k] is None or tight(*nxt):
@@ -909,16 +1347,105 @@ def check_together(builders: Mapping[str, Builder], scene: Scene, design: list[B
         worst["working"] = min(worst["working"], g)
         if g < gap:
             x, y = (inverse(T_table_bench(o.p.cal)) @ np.r_[spot[j], 0, 1])[:2] * 100
-            raise LimitError(f"{other} can't fetch its brick at ({x:.0f}, {y:.0f}) cm and wait there while {name} presses brick "
-                             f"{k + 1}: only {g * 1000:.0f} mm apart. Move that brick farther from the plate")
+            raise Crowded(f"{other} can't fetch its brick at ({x:.0f}, {y:.0f}) cm and wait there while {name} presses brick "
+                             f"{k + 1}: only {g * 1000:.0f} mm apart. Move that brick farther from the plate", other, spot[j])
         way = b.p.ws.connect(mine.q_grip, mine.q_place)
         if way is not None:
             legs = np.vstack([line(p, q) for p, q in zip([mine.q_grip, *way], way)])
             g = apart(scene, {name: legs, other: w[:1]})
             worst["going in"] = min(worst["going in"], g)
             if g < gap:
-                raise LimitError(f"{name} has no clear way in for brick {k + 1} past {other}, waiting: {g * 1000:.0f} mm")
+                raise Crowded(f"{name} has no clear way in for brick {k + 1} past {other}, waiting: {g * 1000:.0f} mm", other, spot[j])
     return worst
+
+
+CLASH = 10.0                 # s it costs when a loose brick can only be fetched once the other arm is off the plate
+
+
+def meanwhile(steps: list[tuple[int, str]], k: int) -> list[int]:
+    """The bricks the other arm does between this arm's last one and brick k: while it fetches and holds brick k. While the very first
+    one is fetched the other arm looks at the plate and feels it, where its own first one goes."""
+    name, i = dict(steps)[k], [j for j, _ in steps].index(k)
+    if i == 0:
+        return [j for j, n in steps if n != name][:1]
+    out = []
+    for j, n in reversed(steps[:i]):
+        if n == name:
+            break
+        out.append(j)
+    return out
+
+
+def pick_bricks(builders: Mapping[str, Builder], scene: Scene, design: list[Brick], steps: list[tuple[int, str]], name: str,
+                there: list[np.ndarray], work: Mapping[int, np.ndarray]) -> list[int]:
+    """rehearse, but of all loose bricks of a kind each step gets one that can be fetched while the other arm does what it does just then,
+    and that is carried in quickly. Indices into there. work: see Turns."""
+    from scipy.optimize import linear_sum_assignment
+    b, mine, seen = builders[name], [k for k, n in steps if n == name], builders[name].seen
+    other, cost = next(n for n in builders if n != name), np.full((len(mine), len(there)), 1e4)
+    near = {k: np.vstack(x) if (x := [work[j] for j in meanwhile(steps, k) if j in work]) else None for k in mine}
+    try:
+        for i, t in enumerate(there):
+            s = b.spot(t)
+            b.seen = [s]                                  # by itself; rehearse looks at its neighbours, and makes the real plans
+            try:
+                down = [straight_down(b, q, HOVER) for q in hovers(b, t, TIP_CLEARANCE) if q is not None]
+            except LimitError:
+                down = []
+            finally:
+                b.seen = seen
+            for a, k in enumerate(mine):
+                if not down or not fits(design[k], s) or k not in work:
+                    continue
+                far, d = min(((float(np.abs(work[k] - d[0]).max(1).min()), d) for d in down), key=lambda x: x[0])
+                clash = near[k] is not None and apart(scene, {name: d, other: near[k]}) < PLAN_GAP + ROOM
+                cost[a, i] = CLASH * clash + far + 1e-3 * i
+    finally:
+        b.seen = seen
+    rows, cols = linear_sum_assignment(cost)
+    first = [int(c) for _, c in sorted(zip(rows, cols))]
+    order = first + [i for i in range(len(there)) if i not in first]
+    return [order[i] for i in rehearse(b, [design[k] for k in mine], [there[i] for i in order])]
+
+
+def on_the_plate(builders: Mapping[str, Builder], design: list[Brick], steps: list[tuple[int, str]]) -> dict[int, np.ndarray]:
+    """Turns.work."""
+    out = {}
+    for k, n in steps:
+        ways = []
+        for q in over_plate(builders[n], design[k], design[:k]):
+            try:
+                ways.append(straight_down(builders[n], q, HOVER))
+            except LimitError:
+                pass
+        if ways:
+            out[k] = np.vstack(ways)
+    return out
+
+
+def ways_out(builders: Mapping[str, Builder], steps: list[tuple[int, str]], first: Mapping[int, object]) -> dict[int, np.ndarray]:
+    """Turns.exits, from the plans check_together made."""
+    out = {}
+    for i, (k, n) in enumerate(steps):
+        j = next((j for j, o in steps[i + 1:] if o == n), None)
+        if k in first and j in first and (way := builders[n].p.ws.connect(first[k].q_place, first[j].q_grip)):
+            out[k] = np.vstack([line(p, q) for p, q in zip([first[k].q_place, *way], way)])
+    return out
+
+
+def waiting_places(b: Builder, left: bool) -> list[np.ndarray]:
+    """TurnBuilder.parks: joints with the hand level beside the plate, on its own side, turned every way."""
+    from .autocal import inverse_kinematics
+    out, ws = [], b.p.ws
+    for beyond in np.arange(OVER + 0.015, 0.27, 0.045):
+        for row in (-6, 4, 15.5, 27, 37):
+            at = b.plate.at(PLATE_STUDS - 0.5 + beyond / PITCH if left else -0.5 - beyond / PITCH, row)
+            for yaw in (b.plate.yaw, b.plate.yaw + math.pi / 2):
+                for T in grasp_flange(b.p.cal, BrickPose(at, yaw, 0.032, 0.016, None), flange_pose(ws.start), HOVER + 0.04):
+                    q = inverse_kinematics(T, ws.start)
+                    if q is not None and ws.problem(q, q) is None:
+                        out.append(q)
+    return out
 
 
 def out_of_the_way(builders: Mapping[str, Builder], scene: Scene, design: list[Brick], steps: list[tuple[int, str]],
@@ -928,17 +1455,28 @@ def out_of_the_way(builders: Mapping[str, Builder], scene: Scene, design: list[B
     return room is not None and room >= gap
 
 
-def clearance(builders: Mapping[str, Builder], scene: Scene, design: list[Brick], steps: list[tuple[int, str]], name: str, spot) -> float | None:
-    """The gap while this arm fetches a brick there and the other one is at its worst place for that; None: out of reach."""
+def clearance(builders: Mapping[str, Builder], scene: Scene, design: list[Brick], steps: list[tuple[int, str]], name: str, spot,
+              work: Mapping[int, np.ndarray] | None = None) -> float | None:
+    """The gap while this arm fetches a brick there and the other one is at its worst place for that; None: out of reach.
+    work: Turns.work, if that was worked out already."""
     b = builders[name]
     try:
         here = [straight_down(b, q, HOVER) for q in hovers(b, spot, TIP_CLEARANCE) if q is not None]
-        there = [straight_down(builders[n], q, HOVER) for k, n in steps if n != name
-                 for q in over_plate(builders[n], design[k], design[:k])]
+        there = [work[k] for k, n in steps if n != name and k in work] if work else at_the_plate(
+            builders[next(n for n in builders if n != name)], design, [k for k, n in steps if n != name])
     except LimitError:
         return None
     other = next(n for n in builders if n != name)
-    return min((apart(scene, {name: h, other: t}) for h in here for t in there), default=np.inf) if here else None
+    return None if not here else apart(scene, {name: np.vstack(here), other: np.vstack(there)}) if there else np.inf
+
+
+def at_the_plate(b: Builder, design: list[Brick], ks: list[int]) -> list[np.ndarray]:
+    """Straight down to each of those bricks' places, every way that arm can. The same for every loose brick of the other one, so worked
+    out once: for the house's 37 loose bricks that was half of the planning at the start (2026-12-29)."""
+    key = (tuple(design), tuple(ks), b.plate_z, *b.plate.origin, b.plate.yaw)
+    if getattr(b, "_at_the_plate", (None,))[0] != key:
+        b._at_the_plate = key, [straight_down(b, q, HOVER) for k in ks for q in over_plate(b, design[k], design[:k])]
+    return b._at_the_plate[1]
 
 
 def share_out(seen: list[np.ndarray], middle: np.ndarray, need: Mapping[str, int]) -> dict[str, list[np.ndarray]]:
@@ -957,18 +1495,46 @@ def share_out(seen: list[np.ndarray], middle: np.ndarray, need: Mapping[str, int
 
 
 class OnDemand:
-    """A camera that only runs while pictures are wanted: two of them streaming all along would load the computer."""
+    """A camera that only runs while pictures are wanted: two of them streaming all along would load the computer.
+    ahead() starts it without waiting: that takes 2 to 3 s, and there is planning or travelling to do meanwhile."""
 
     def __init__(self, serial: str):
-        self.serial, self.cam = serial, None
+        self.serial, self.cam, self._coming, self._lock = serial, None, None, threading.Lock()
+
+    def ahead(self) -> None:
+        with self._lock:
+            if self.cam is None and self._coming is None:
+                self._coming = Future()
+                threading.Thread(target=self._open, args=(self._coming,), daemon=True).start()
+
+    def _open(self, coming: Future) -> None:
+        from .vision import Camera
+        try:
+            coming.set_result(Camera(self.serial))        # ready once made: it lets the exposure settle itself
+        except BaseException as e:
+            coming.set_exception(e)
+
+    def ready(self):
+        """The camera itself, running."""
+        if self.cam is None:
+            self.ahead()
+            coming = self._coming
+            try:
+                self.cam = coming.result()
+            finally:
+                self._coming = None                       # after an error the next one tries again
+        return self.cam
 
     def frame(self):
-        if self.cam is None:
-            from .vision import Camera
-            self.cam = Camera(self.serial)                # ready once made: it lets the exposure settle itself
-        return self.cam.frame()
+        return self.ready().frame()
 
     def close(self) -> None:
+        coming, self._coming = self._coming, None
+        if coming is not None and self.cam is None:
+            try:
+                self.cam = coming.result(10)
+            except Exception:                             # it never came up
+                pass
         cam, self.cam = self.cam, None
         if cam is not None:
             cam.close()
@@ -978,6 +1544,15 @@ class OnDemand:
 
     def __exit__(self, *exc) -> None:
         self.close()
+
+
+def watch_over(paper, design: list[Brick], serial: str, state: Callable[[], dict], log: Callable, camera) -> Checker:
+    """The overhead camera on the plate, in a process of its own; inside this one with a stand-in for the camera, which no other process has."""
+    b, back = paper.builders["left"], inverse(paper.T["left"])
+    x, y = (back @ np.r_[b.plate.origin, 0, 1])[:2]
+    set_up = dict(camera=serial, T=paper.T_bench_cam.tolist(), grid=[float(x), float(y), float(b.plate.yaw + math.atan2(back[1, 0], back[0, 0]))],
+                  top=float(b.plate_z), design=[(d.col, d.row, d.layer, d.cols, d.rows, d.colour) for d in design])
+    return Checker(set_up, state, log, None if getattr(camera, "__module__", "") == "urcell.vision" else (camera, dark))
 
 
 def travel(cfg, b: Builder, goal: np.ndarray, speed: float) -> None:
@@ -1014,10 +1589,13 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--bricks", type=int, default=99, metavar="N", help="stop after this many")
     ap.add_argument("--on", default="", metavar="1-19,22", help="these bricks of the design are already on the plate")
     ap.add_argument("--look", action="store_true", help="forget what an earlier run saw")
+    ap.add_argument("--survey", action="store_true", help="look at the plate and feel it afresh, even if it hasn't moved since the last build")
     ap.add_argument("--plan-only", action="store_true", help="find the bricks and check everything; no motion")
     ap.add_argument("--looks-only", type=int, default=0, metavar="N", help="only look at every loose brick close up, N times, one arm at "
                     "a time, and go home; nothing is touched")
     ap.add_argument("--speed", type=float, default=0.8, help="joint speed, rad/s")
+    ap.add_argument("--checker", choices=["on", "off"], default="on", help="on: bricks proven by force and height are checked in passing by the "
+                    "next arm and by the overhead camera; off: the arm that pressed a brick stops and looks at it, every time")
     ap.add_argument("-y", "--yes", action="store_true")
     a = ap.parse_args(argv)
     from . import keep_going
@@ -1046,7 +1624,6 @@ def run(a) -> int:
     from .manip_cli import _check_cal, _confirm, _pick_workspace, _tcp_offset
     from .poses import REAL_FILE, PoseStore
     from .studs import coloured_bricks
-    from .vision import Camera
     cfg, names = load_config(), ["left", "right"]
     design, who = load_shared(a.design)
     cals, poses = {n: Calibration.load(n) for n in names}, PoseStore(REAL_FILE)
@@ -1057,7 +1634,7 @@ def run(a) -> int:
         if not _confirm(f"{a.only or 'both arms, moving at once,'} will {'look at every loose brick' if a.looks_only else 'press bricks onto the plate'}, and go on a few seconds after a "
                         "broken link. Area clear, hand on the e-stop?", a.yes):
             return 1
-        args = [a.design, "--bricks", str(a.bricks), "--speed", str(a.speed), "-y"] + ["--look"] * a.look
+        args = [a.design, "--bricks", str(a.bricks), "--speed", str(a.speed), "--checker", a.checker, "-y"] + ["--look"] * a.look + ["--survey"] * a.survey
         args += (["--only", a.only] if a.only else []) + (["--on", a.on] if a.on else [])
         args += ["--looks-only", str(a.looks_only)] if a.looks_only else []           # without this the worker would build
         return keep_going.run([sys.executable, "-u", "-m", "urcell.build_two", *args], [cfg.arm(n).host(False) for n in names])
@@ -1095,6 +1672,9 @@ def run(a) -> int:
     log = say
     homes, starts = {n: poses.get(n, "home") for n in names}, {n: build_start(poses, n) for n in names}
     with ExitStack() as st:
+        ceiling = st.enter_context(OnDemand(cals["left"].overhead["camera"]))
+        if not again:
+            ceiling.ahead()                               # while the arms are being connected
         cell = st.enter_context(open_cell(names, control=not a.plan_only, sim=False, config=cfg))
         scene = Scene.load(cfg)
         if scene is None:
@@ -1115,14 +1695,16 @@ def run(a) -> int:
                        workspace=_pick_workspace(cals[n], starts[n]), joint_speed=a.speed, log=lambda s, n=n: log(f"{n}: {s}"))
             p.ws.own = scene.alone(n)
             b = builders[n] = TurnBuilder(p, plate, z, learned_offset(n))
-            b.order, b.mends = {d: k for k, d in enumerate(design)}, MENDS
+            b.order, b.mends, b.fix = {d: k for k, d in enumerate(design)}, MENDS, look_fix(cals[n])
+            b.as_needed = not a.looks_only
             p.make_way, p.at_plate = b.make_way, lambda b=b, n=n: b.turns.plate == n
         middle = (inverse(T_table_bench(cals["left"])) @ np.r_[builders["left"].plate.at(15.5, 15.5), 0, 1])[:2]
 
         def over(n: str) -> bool:
-            tip = (scene.bases[n] @ flange_pose(guard.look(n)[0]) @ np.r_[cals[n].tip, 1])[:2]
+            tip = (scene.bases[n] @ flange_pose(guard.heading(n)) @ np.r_[cals[n].tip, 1])[:2]       # on its way off is as good as off
             return bool(np.abs(tip - middle).max() < PLATE_STUDS / 2 * PITCH + OVER)
         turns = Turns(design, set(notes.done), [k for k, _ in steps], guard, over, names, notes.tries)
+        turns.whose = dict(enumerate(who))
         for b in builders.values():
             b.turns, b.built = turns, [design[k] for k in sorted(notes.done)]
         if not a.plan_only:
@@ -1145,38 +1727,62 @@ def run(a) -> int:
                 travel(cfg, builders[n], homes[n], a.speed)
                 guard.drive(None)
         from .stock import Cell
-        paper, roughs, spare, close = Cell(), {}, {}, {}
+        if not a.plan_only:
+            for n in unknown:
+                builders[n].p.camera.ahead()
+        paper, roughs, spare, close, above, warnings, first, checker = Cell(), {}, {}, {}, [None], [], {}, None
+        busy = turns.work = on_the_plate(builders, design, steps) if len(active) > 1 else {}
 
         def from_overhead(warn: bool = False) -> list[Seen]:
             """Loose bricks of the design's kinds on the table, bench frame. Only if the camera and the plate are in their places."""
-            with Camera(cals["left"].overhead["camera"]) as cam:
-                time.sleep(1.0)
-                images = pictures(cam)
-                shift = plate_place(cam, paper)
+            with checker.rest() if checker else nullcontext():
+                try:
+                    cam = ceiling.ready()                 # it has let its exposure settle
+                    images = pictures(cam)
+                    shift = next((x for i in images[1:] if (x := paper.plate_shift(i)) is not None), None)
+                    if shift is None and len(notes.done) < 2:  # with a model on it no picture will do
+                        shift = plate_place(cam, paper)
+                finally:
+                    ceiling.close()
             log(check_plate(shift, len(notes.done) > 1))  # one small brick doesn't show on the white plate
+            above[0] = shift
             at = {n: cell[n].joints() if n == guard.me or guard.me is None else guard.look(n)[0] for n in names}
-            look = paper.look(images[0].shape, at)
-            there = merged([coloured_bricks(i, paper.optics, paper.T_bench_cam, {d.colour for d in design}, {d.size for d in design}, look) for i in images])
-            if warn:
-                every = merged([there, *(coloured_bricks(i, paper.optics, paper.T_bench_cam, (None,), ((4, 2), (2, 2)), look) for i in images)])
-                for x in paper.left_over(images[0], every, at):
-                    if x["colour"]:
-                        log(f"MISSED? something {x['colour']} at ({x['xy'][0] * 100:.0f}, {x['xy'][1] * 100:.0f}) cm: {x['why']}")
+            look, sizes = paper.look(images[0].shape, at), {d.size for d in design}
+            find = lambda i, colours, sizes: coloured_bricks(i, paper.optics, paper.T_bench_cam, colours, sizes, look)
+            if not warn:                                  # the arms may be moving: one after the other
+                there = merged([find(i, {d.colour for d in design}, sizes) for i in images])
+            else:
+                with ThreadPoolExecutor(4) as pool:
+                    there = merged(list(pool.map(lambda i: find(i, {d.colour for d in design}, sizes), images)))
+
+                def missed():
+                    every = merged([there, find(images[0], (None,), ((4, 2), (2, 2)))])       # the picture the rest is judged by
+                    for x in paper.left_over(images[0], every, at):
+                        if x["colour"]:
+                            log(f"MISSED? something {x['colour']} at ({x['xy'][0] * 100:.0f}, {x['xy'][1] * 100:.0f}) cm: {x['why']}")
+                warnings.append(threading.Thread(target=missed, daemon=True))
+                warnings[0].start()                       # nothing waits for it but the arms' first move
             return [s for s in there if -0.66 < s.xy[0] < 1.13 and -0.54 < s.xy[1] < 0.08]                # on the table
         if not unknown and not again and not a.plan_only and all(np.abs(cell[n].joints() - homes[n]).max() < math.radians(2) for n in names):
             from_overhead()                               # only for its check of the plate
         if unknown:
             seen = from_overhead(warn=True)
+            if not a.survey:
+                for n in unknown:
+                    if what := recall(builders[n], above[0]):
+                        log(f"{n}: known from an earlier build: {what}")
+            for n in unknown:
+                builders[n].above = above[0]
             for n in names:
                 T = T_table_bench(cals[n])
                 builders[n].seen = [s._replace(xy=(T @ np.r_[s.xy, 0, 1])[:2], yaw=s.yaw + math.atan2(T[1, 0], T[0, 0])) for s in seen]
             for n, spots in share_out([s.xy for s in seen], middle, {n: len(mine[n]) for n in unknown}).items():
                 b, there = builders[n], [(T_table_bench(cals[n]) @ np.r_[s, 0, 1])[:2] for s in spots]
                 if len(active) > 1:
-                    room = {i: clearance(builders, scene, design, steps, n, t) for i, t in enumerate(there)}
+                    room = {i: clearance(builders, scene, design, steps, n, t, busy) for i, t in enumerate(there)}
                     # those it can fetch at any time first, then the ones close to the plate, the least close first
                     fine = sorted((i for i, g in room.items() if g is not None), key=lambda i: -min(room[i], PLAN_GAP + ROOM))
-                    close[n] = [there[i] for i in fine if room[i] < PLAN_GAP + ROOM]
+                    close[n] = [there[i] for i in fine if room[i] < PLAN_GAP + ROOM]           # in the way of some brick of the other arm's, not of all
                     if len(fine) < len(mine[n]):
                         good = ", ".join(f"({x * 100:.0f}, {y * 100:.0f})" for x, y in BRICK_SPOTS[n][:len(mine[n])])
                         bad = ", ".join(f"({s[0] * 100:.0f}, {s[1] * 100:.0f})" for i, s in enumerate(spots) if i not in fine)
@@ -1185,7 +1791,7 @@ def run(a) -> int:
                     spots, there = [spots[i] for i in fine], [there[i] for i in fine]
                 b.p.flange = lambda q=starts[n]: flange_pose(q)                             # as if it stood at its start
                 try:
-                    pick = rehearse(b, [design[k] for k in mine[n]], there)
+                    pick = pick_bricks(builders, scene, design, steps, n, there, busy) if busy else rehearse(b, [design[k] for k in mine[n]], there)
                     roughs[n], spare[n] = [there[i] for i in pick], [t for i, t in enumerate(there) if i not in pick]
                     turn, dist, same = b.one_view(design[mine[n][0]], roughs[n])
                 finally:
@@ -1208,27 +1814,28 @@ def run(a) -> int:
             return out
         for n, b in builders.items():
             b.from_above = lambda n=n: from_above(n)
-            b.aside = lambda n=n: travel(cfg, builders[n], homes[n], a.speed)
+            b.home = lambda n=n: travel(cfg, builders[n], homes[n], a.speed)
             b.back = lambda n=n: travel(cfg, builders[n], starts[n], a.speed)
+        for n, b in builders.items():                     # for putting things right
+            b.anew = 0 if again else 1
+            b.close = [] if len(active) == 1 else close[n] if n in unknown else None
         if len(active) > 1:
             loose = {n: roughs[n] if n in roughs else [x and x.center for x in fetched(notes, n, mine[n])] for n in active}
             for n in active:
                 b = builders[n]
                 if n not in roughs:
                     b.seen = [Seen(x.center, x.colour, x.yaw, x.studs) for x in notes.arms[n]["loose"]]
-                    close[n] = [s for s in loose[n] if s is not None
-                                and (clearance(builders, scene, design, steps, n, s) or 0.0) < PLAN_GAP + ROOM]
-            try:                                          # close to the plate can still be fine for where the other arm is just then
-                room = check_together(builders, scene, design, steps, loose)
-            except LimitError:
-                for n in active:
-                    builders[n].tight = close[n]
-                room = check_together(builders, scene, design, steps, loose)
-                log("close to the plate, fetched only while the other arm is away: " + ", ".join(
-                    f"{sum(any(np.linalg.norm(t - s) < 0.02 for t in close[n]) for s in loose[n] if s is not None)} by the {n} arm" for n in active))
+            room = plan_together(builders, scene, design, steps, loose, first)
+            if any(builders[n].tight for n in active):
+                log("close to the plate, fetched only while the other arm is away: " + ", ".join(f"{len(builders[n].tight)} by the {n} arm" for n in active))
+            turns.exits = ways_out(builders, steps, first)
+            for n in active:
+                builders[n].parks = waiting_places(builders[n], n == "left")
             if np.isfinite(room["working"]):
                 log(f"on paper the arms stay {room['working'] * 1000:.0f} mm apart while one presses and one waits, "
                     f"{room['going in'] * 1000:.0f} mm on the way in")
+        for t in warnings:                                # nothing heavy may run while an arm moves
+            t.join()
         if a.plan_only:
             return 0
         keep = threading.Lock()
@@ -1238,7 +1845,24 @@ def run(a) -> int:
                 for k, v in what.items():
                     old = json.loads(PLATE_FILE.read_text(encoding="utf-8")).get(k, {})
                     save_plate(**{k: {**old, n: v}})
-        t0 = time.monotonic()
+        t0, glanced = time.monotonic(), {}
+
+        def last_look(n: str) -> None:
+            """The arm that puts the last brick on is over the model anyway: a picture or two show whether all that can be seen is as it was put
+            there. It took 57 s to go home, come back, look at 2 bricks and feel them (2026-12-28)."""
+            b = builders[n]
+            with keep:                                    # only one of them
+                if set(b.turns.doing) - b.turns.done or b.turns.looked_over:
+                    return
+                b.turns.looked_over = True
+            ks = on_top(design, b.turns.done)
+            b.turns.enter(n, None, b.alive)
+            try:
+                b.rise()
+                glanced.update(b.overlook(ks))
+            except (VisionError, LimitError) as e:        # then it is gone over the long way
+                b.p.log(f"  {e}")
+            b.turns.leave(n)
 
         def job(n: str, todo: list[int]) -> None:
             b, q = builders[n], cell[n].joints()
@@ -1247,6 +1871,11 @@ def run(a) -> int:
                     b._at_plate(design[todo[0]])          # its start is over the plate: wait for its turn at home, not there
                 travel(cfg, b, starts[n], a.speed)
             work(b, todo, roughs.pop(n, None), notes, learned, log, spare.get(n, ()))
+            last_look(n)
+            if set(b.turns.doing) <= b.turns.done:
+                if checker:
+                    checker.close()                       # it has the camera
+                ceiling.ahead()                           # for the picture at the end, while this arm goes home
             b.p.camera.close()
             travel(cfg, b, homes[n], a.speed)
 
@@ -1276,14 +1905,16 @@ def run(a) -> int:
             return 0 if not missed else 1
 
         def begin(todo: list[int]) -> None:
-            fresh = Turns(design, set(notes.done), todo, guard, over, names, notes.tries)
+            fresh = Turns(design, set(notes.done), todo, guard, over, names, notes.tries).share(turns)
             for b in builders.values():
                 b.turns = fresh
 
         def inspect() -> dict[int, tuple[str, str]]:
-            found, there = {}, on_top(design, notes.done)
+            there, tours = on_top(design, notes.done), {}
+            found = {k: (FINE, "") for k in there if glanced.get(k)}
             for n in names:
-                its = [k for k in there if who[k] == n and n in notes.arms]
+                its = [k for k in there if who[k] == n and n in notes.arms and k not in found
+                       and not (glanced and k not in glanced and k in notes.proven)]
                 if not its:
                     continue
 
@@ -1293,28 +1924,45 @@ def run(a) -> int:
                     b._at_plate(design[its[0]])
                     travel(cfg, b, starts[n], a.speed)
                     found.update(go_over(b, its))
+                    b.turns.leave(n)                      # the other one may come as soon as this hand is off the plate
                     b.p.camera.close()
                     travel(cfg, b, homes[n], a.speed)
-                    b.turns.leave(n)
-                together({n: tour}, guard)
+                tours[n] = tour
+            if tours:
+                together(tours, guard)
             return found
+        def now() -> dict:
+            t = builders["left"].turns
+            return dict(done=set(t.done), coming=[k for k in t.doing if k not in t.done][:2], busy=t.mending, strays=list(notes.strays),
+                        joints={n: guard.look(n)[0] for n in names})
+        if a.checker == "on":
+            ceiling.close()                               # one program at a time can have it
+            from .vision import Camera
+            checker = st.enter_context(watch_over(paper, design, cals["left"].overhead["camera"], now, log, Camera))
+            checker.unseen |= set(on_top(design, notes.done))        # a person may have put one right since
+            for b in builders.values():
+                b.checker = checker
         try:
             together({n: (lambda n=n: job(n, mine[n])) for n in active}, guard)
+            if checker:                                   # the final check needs the camera; what it finds is put right with a look at each
+                checker.close()
             log(f"{len(notes.done)} of {len(design)} bricks are on, {time.monotonic() - t0:.0f} s")
             unknown.clear()
             stamp = time.strftime("%Y%m%d-%H%M%S")
             for turn in range(1, ROUNDS + 1):
                 begin([])
-                found = inspect()
+                found, quick = inspect(), sum(glanced.values())
                 bad = [k for k in sorted(found) if found[k][0] == WRONG]
-                log(f"check {turn}: {len(found)} bricks looked at and felt, {len(bad)} wrong; {len(notes.done) - len(found)} lie under others")
+                log(f"check {turn}: {len(found)} bricks looked at{' and felt' if len(found) > quick else ''}, {len(bad)} wrong; {len(notes.done) - len(found)} lie under others"
+                    + (" or were seen in place when they were pressed" if quick else ""))
                 for k, (state, why) in sorted(found.items()):
                     if state != FINE:
                         log(f"  brick {k + 1} ({design[k].colour or 'any colour'}, {who[k]}): {state}, {why}")
                 o = cals["left"].overhead
                 eye = next((b for b in builders.values() if b.grid is not None and b.p.arm.name == "left"), None)
                 if eye is not None:
-                    with Camera(o["camera"]) as cam:
+                    with ceiling:
+                        cam = ceiling.ready()
                         log("  " + check_plate(paper.plate_shift(cam.frame()), True))
                         with dark(cam):
                             image = cam.frame()
@@ -1334,6 +1982,7 @@ def run(a) -> int:
                 notes.done -= set(bad)
                 notes.goal = sorted({*(notes.goal or []), *bad})
                 notes.save()
+                glanced.clear()                           # what was seen before a repair doesn't count after it
                 begin(bad)
                 together({n: (lambda n=n, x=x: job(n, x)) for n in names if (x := [k for k in bad if who[k] == n])}, guard)
         except GaveUp as e:

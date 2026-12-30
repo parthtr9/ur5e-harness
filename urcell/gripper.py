@@ -14,6 +14,7 @@ from .arm import ArmError
 INIT, FORCE, POSITION, SPEED = 0x0100, 0x0101, 0x0103, 0x0104
 STATUS = 0x0200                       # init state, grip state, position, -, -, fault
 MOVING, REACHED, HOLDING, DROPPED = 0, 1, 2, 3
+THERE = 40                            # per mille, 1 mm: near enough to where they were sent
 GRIP = {MOVING: "moving", REACHED: "at position, nothing held", HOLDING: "holding", DROPPED: "dropped"}
 
 
@@ -95,27 +96,34 @@ class Gripper:
         init, grip, pos, _, _, fault = struct.unpack(">6H", r[3:-2])
         return GripperState(init == 1, grip, pos, fault)
 
-    def move(self, position: int, force: int = 30, speed: int = 30, timeout: float = 6.0) -> GripperState:
-        """Move the jaws and wait. force 20..100 %, speed 1..100 %. Returns the final state."""
+    def move(self, position: int, force: int = 30, speed: int = 30, timeout: float = 6.0, passed: int | None = None) -> GripperState:
+        """Move the jaws and wait. force 20..100 %, speed 1..100 %. Returns the final state; at once if the jaws are there already.
+        passed: when opening, return as soon as they are wider than that; they go on opening by themselves."""
         if not (0 <= position <= 1000 and 20 <= force <= 100 and 1 <= speed <= 100):
             raise GripperError(f"bad gripper command: position {position}, force {force}, speed {speed}")
         s = self.state()
         if not s.initialized or s.fault:
             raise GripperError(f"gripper not ready: {s}. After a power-up run: ur gripper ARM init")
+        if s.grip in (REACHED, HOLDING) and abs(s.position - position) <= THERE:           # closed on nothing it reads holding, 29 to 37
+            return s
+        first, t0 = s.position, time.monotonic()
         self._write(FORCE, force)
         self._write(SPEED, speed)
         self._write(POSITION, position)
         deadline = time.monotonic() + timeout
-        time.sleep(0.3)                        # let the grip state leave its old value
         before = None
         while True:
             s = self.state()
             if s.fault:
                 raise GripperError(f"gripper fault: {s}")
-            if s.grip in (REACHED, HOLDING, DROPPED) and s == before:     # same answer twice: settled
+            if passed is not None and s.position >= passed:
+                return s
+            # The same answer twice: settled. Right after the command it may still be the answer from before: 0.3 s, unless the jaws have moved.
+            fresh = abs(s.position - first) > THERE or time.monotonic() - t0 > 0.3
+            if fresh and s.grip in (REACHED, HOLDING, DROPPED) and s == before:
                 return s
             before = s
-            time.sleep(0.05)
+            time.sleep(0.02)
             if time.monotonic() > deadline:
                 raise GripperError(f"gripper still moving after {timeout:.0f} s: {s}")
 
@@ -130,8 +138,11 @@ class Gripper:
             time.sleep(0.1)
         return s
 
-    def open(self, **kw) -> GripperState:
-        s = self.move(1000, **kw)
+    def open(self, passed: int | None = None, **kw) -> GripperState:
+        """passed: don't wait for more than that (the jaws still open all the way)."""
+        s = self.move(1000, passed=passed, **kw)
+        if passed is not None and s.position >= passed:
+            return s
         if s.position < 950:
             raise GripperError(f"the jaws did not open fully: {s}")
         return s

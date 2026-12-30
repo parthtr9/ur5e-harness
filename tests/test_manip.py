@@ -1,4 +1,5 @@
 """Calibration, brick finding and the pick sequence, against rendered images and a kinematic fake arm."""
+from types import SimpleNamespace
 import contextlib
 import functools
 import math
@@ -458,6 +459,27 @@ def test_gripper_waits_through_a_stale_state():
     assert port.writes == [(0x101, 30), (0x104, 30), (0x103, 0)]
     with pytest.raises(G.GripperError):
         G.Gripper("x", port=FakePort()).move(1200)
+
+
+def test_the_gripper_does_not_wait_for_what_is_so_already():
+    port = FakePort()
+    port.read = lambda n: port.b if port.b[1] == 6 else G.crc(bytes([1, 3, 12]) + b"".join(v.to_bytes(2, "big") for v in (1, 1, port.at.pop(0), 0, 0, 0)))
+    port.at = [990]
+    assert G.Gripper("x", port=port).open(speed=100).position == 990 and port.writes == []
+    port.at = [612, 640, 700, 760, 900]
+    assert G.Gripper("x", port=port).open(speed=40, passed=740).position == 760          # on its way, wide enough
+    assert port.writes[-1] == (0x103, 1000) and port.at == [900]
+    port.at = [1000, 1000, 1000, 800, 612, 612]                                          # twice the same, but from before it moved
+    assert G.Gripper("x", port=port).move(0).position == 612
+
+
+def test_a_brisk_arm_uses_the_highest_acceleration_allowed():
+    from urcell.arm import Arm
+    arm = Arm.__new__(Arm)
+    arm.cfg, arm.brisk = SimpleNamespace(motion=SimpleNamespace(max_joint_accel=2.0, max_linear_accel=1.5)), False
+    assert arm._accel("joint", None) is None and arm._accel("linear", 0.4) == 0.4
+    arm.brisk = True
+    assert arm._accel("joint", None) == 2.0 and arm._accel("linear", None) == 1.5 and arm._accel("linear", 0.4) == 0.4
 
 
 def test_calibration_file_round_trip(tmp_path):
