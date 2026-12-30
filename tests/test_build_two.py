@@ -700,3 +700,119 @@ def test_what_was_found_out_is_still_known_after_a_restart(tmp_path):
     notes.save()
     again = W.TwoNotes({n: a.cal for n, a in shared["arms"].items()}, W.load_shared(DESIGN)[0], tmp_path / "two.json")
     assert again.load() and again.known == {"14,15,5": "searched"} and again.strays == [[17.5, 21.0]]
+
+
+def test_of_two_that_block_each_other_the_one_not_at_the_plate_makes_way(monkeypatch):
+    """2026-12-28, in rehearsal: both were about to start a move, nobody waited for a turn, and the build ended after 3 s."""
+    monkeypatch.setattr(W, "GIVE_WAY", 0.05)
+    a, b, guard = dots()
+
+    def right():                                                     # its own way crosses left's: it leaves, and left gets through
+        try:
+            with guard.can_yield("right", (True, "right")):
+                guard.check_paths({"right": way(0.0, 1.2)})
+        except W.InTheWay:
+            b.q = np.r_[-2.0, np.zeros(5)]
+            return "made way"
+    t, out = in_thread(guard, "right", right)
+    with guard.can_yield("left", (False, "left")):
+        guard.check_paths({"left": way(1.0, -0.2)})                  # must not raise
+    t.join(5)
+    assert out == ["made way"] and "left" in guard._way and not guard._yields
+
+
+@pytest.fixture
+def blocked_mover(monkeypatch):
+    """A TurnPicker whose moves are blocked as often as told."""
+    a, b, guard = dots()
+    a.guard, said, ranks, blocks = guard, [], [], []
+
+    def joint_move(self, options, what):
+        ranks.append(guard._yields.get("left"))
+        if blocks:
+            blocks.pop()
+            raise W.InTheWay("the arms block each other")
+        return options[0]
+    monkeypatch.setattr(W.Picker, "joint_move", joint_move)
+    p = object.__new__(W.TurnPicker)
+    p.arm, p.log = a, said.append
+    return p, blocks, ranks
+
+
+def test_after_making_way_the_move_is_planned_again(blocked_mover):
+    p, blocks, ranks = blocked_mover
+    way_made = []
+    p.make_way, p.at_plate = lambda: way_made.append(1), lambda: False
+    blocks[:] = [1, 1]
+    assert p.joint_move(["there"], "x") == "there" and len(way_made) == 2 and ranks == [(True, "left")] * 3
+    blocks[:] = [1] * 9
+    with pytest.raises(LimitError, match="block each other"):        # not for ever
+        p.joint_move(["there"], "x")
+
+
+def test_one_that_cannot_get_away_leaves_it_to_the_other(blocked_mover):
+    p, blocks, ranks = blocked_mover
+
+    def stuck():
+        raise LimitError("no clear path")
+    p.make_way = stuck
+    blocks[:] = [1]
+    assert p.joint_move(["there"], "x") == "there" and ranks == [(True, "left"), None]
+
+
+def test_making_way_takes_the_plate_and_looking_round_gives_it_back(tmp_path, monkeypatch):
+    b = crew(world(), tmp_path)[1]["right"]
+    did = []
+    monkeypatch.setattr(b.turns, "_others_off", lambda n: True)
+    monkeypatch.setattr(b, "rise", lambda: did.append("up"))
+    b.aside, b.back = lambda: did.append("home"), lambda: did.append("back")
+    b.make_way()
+    assert did == ["up", "home", "back"] and b.turns.plate == "right"
+    monkeypatch.setattr(b, "one_view", lambda *x: (0.0, 0.2, True))
+    monkeypatch.setattr(b, "look_all", lambda *x: ["brick"])
+    monkeypatch.setattr(U.Builder, "survey", lambda *x: None)
+    first = b.turns.design[[k for k in b.turns.doing][1]]
+    assert b.look_round(first, [], []) == ["brick"] and b.turns.plate is None
+
+
+def test_an_arm_that_went_home_while_waiting_to_look_comes_back_first(tmp_path, monkeypatch):
+    """From home no look at the plate can be planned: 'too high' ended a rehearsal on 2026-12-28."""
+    b = crew(world(), tmp_path)[1]["right"]
+    did = []
+    b.back = lambda: did.append("back")
+    monkeypatch.setattr(b, "_enter", lambda name, k: setattr(b, "_away", True))
+    monkeypatch.setattr(U.Builder, "survey", lambda *x: did.append("look"))
+    b.survey()
+    assert did == ["back", "look"] and not b._away
+
+
+@pytest.mark.parametrize("seen, high, state", [
+    ("nothing", None, "wrong"),                                      # said MATCHES with a brick missing until 2026-12-28
+    ("nothing", 0.0, "unsure"),                                      # a reflection hid it, but it is felt
+    ("nothing", U.Missing("nothing there"), "wrong"),
+    ("glare", None, "unsure"),                                       # something is there, it just can't be measured
+    ("between", 0.0, "unsure"),                                      # no brick can be on there: the camera is wrong
+    ("between", 0.004, "wrong"),
+    ("between", None, "wrong"),                                      # nothing says that the camera is wrong
+    ("next stud", 0.0, "wrong"),
+])
+def test_the_final_check_never_passes_what_nothing_confirmed(tmp_path, monkeypatch, seen, high, state):
+    from urcell.vision import VisionError
+    b = crew(world(), tmp_path)[1]["left"]
+    brick = b.turns.design[5]
+    b.known, b.sure = {}, True
+
+    def look_on(_):
+        if seen in ("nothing", "glare"):
+            raise (U.Missing if seen == "nothing" else VisionError)("can't see it")
+        return "it"
+
+    def touch(_):
+        if isinstance(high, Exception):
+            raise high
+        return high
+    for name, f in dict(rise=lambda: None, look_on=look_on, touch=touch, other_colour=lambda *x: None,
+                        off=lambda *x: "it is beside its place", between_studs=lambda *x: seen == "between").items():
+        monkeypatch.setattr(b, name, f)
+    assert W.go_over(b, [5])[5][0] == state
+    assert (b.known == {U.place_of(brick): "empty"}) == isinstance(high, Exception)

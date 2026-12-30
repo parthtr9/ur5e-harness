@@ -155,7 +155,7 @@ python3 -m venv .venv && .venv/bin/pip install -e '.[dev,vision]'
 
 `rehearse_two.py` runs the real two-arm program, planner and collision guard on a small pyramid. Only the robots, grippers and cameras are stand-ins. It
 ends with a `RESULT` line. `--trouble "2:miss,4:drop"` makes bricks go wrong on purpose; the top of the file lists the kinds.
-Expect 387 tests passed and 16 skipped, which need the URSim simulator or calibration pictures. A rehearsal proves planning and repair logic, not real contact, light or grip.
+Expect 402 tests passed and 16 skipped, which need the URSim simulator or calibration pictures. A rehearsal proves planning and repair logic, not real contact, light or grip.
 
 ## Run it on real arms
 
@@ -189,8 +189,8 @@ The full manual is [docs/recipe-house.md](docs/recipe-house.md); all other comma
 - **The final check sees only the top.** Bricks under others are felt when they are placed, not again at the end: in the house, 2 of 30 are checked last.
 - **Reading a picture is Claude's job, not a program's.** Only 2x4 and 2x2 bricks, in six colours.
 - **Bricks 8 and 28 gave trouble in both builds.** Why is not known.
-- **The arms can still block each other at the start.** With some layouts close to the plate, both wait for the other during the first look, and the
-  build ends before a brick is touched. Seen in rehearsal with a pyramid layout; not fixed.
+- **The newest fixes are only rehearsed.** When both arms wait for each other, one now moves away and plans again. The final check now calls a brick
+  wrong if it was neither seen nor felt. Neither has run on the real arms.
 - **The command link to an arm drops at times**, cause unknown. Builds stop and go on instead.
 
 ## What is where

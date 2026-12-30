@@ -1063,6 +1063,19 @@ def test_a_stray_is_not_found_twice():
     assert b.fallen(brick) is None
 
 
+def test_a_known_stray_does_not_end_the_search_for_another():
+    """Seen from three places there is only the known one; the one looked for shows from the fourth."""
+    b, brick, at, did = fell_over()
+    del b.fallen
+    b.strays, second = [[17.5, 21.0]], b.grid.at(5.0, 25.0)
+    b.views = lambda *a: []
+    b._picture = lambda: None
+    b.see_strays = lambda x, pictures: ([at.center, second], 1.0) if len(pictures) > 3 else ([at.center], 0.77)
+    b.reachable, b.p.joint_move, b.p.ws = lambda w: True, lambda *a: None, None
+    b.look_on = lambda *a, at, **kw: at
+    assert b.fallen(brick) is second
+
+
 @pytest.mark.parametrize("position, says", [(464, "on its side"), (20, "nothing in the jaws")])
 def test_the_jaws_tell_a_brick_on_its_side(position, says):
     b, w, place = builder()

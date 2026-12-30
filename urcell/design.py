@@ -323,13 +323,10 @@ def smallest_change(parts: list[Part], suspects: list[int]) -> str:
     for i in sorted(suspects, key=lambda i: -bricks[i].layer):
         if tried(i, []):
             return f"Smallest change: leave out {named(parts, i)}"
-    kept, out = [i for i in range(len(bricks)) if i not in suspects], []
-    for i in sorted(suspects, key=lambda i: bricks[i].layer):         # no single one does it: put back what goes
+    kept, out = [], []                                    # no single one does it: build it up again from the bottom, without what doesn't go
+    for i in sorted(range(len(bricks)), key=lambda i: (bricks[i].layer, i in suspects)):
         (kept if works([bricks[k] for k in [*kept, i]]) else out).append(i)
-    # bricks that stand on those left out go too
-    while loose := [i for i in kept if not rests(bricks[i], [bricks[k] for k in kept])]:
-        kept, out = [i for i in kept if i not in loose], out + loose
-    return "No single change is enough. It works without " + ", ".join(named(parts, i) for i in sorted(out))
+    return f"No single change is enough. It works without these {len(out)}: " + ", ".join(named(parts, i) for i in sorted(out))
 
 
 def check_order(parts: list[Part]) -> None:

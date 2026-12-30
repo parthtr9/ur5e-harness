@@ -1124,6 +1124,8 @@ class Builder:
             return self.look_on(brick)
         except Missing as e:
             high = self.touch(brick)                      # raises Missing if nothing is there
+            if high is None:                              # beside a taller one: if it is there after all, the next one bumps into it and backs off
+                raise
             raise VisionError(f"{e} to be seen, but " + ("nobody can feel for it" if high is None else "something is there")) from None
 
     def check(self, brick: Brick) -> None:
@@ -1225,8 +1227,8 @@ class Builder:
             wrong = self.off(brick, at) if self.sure else None
             T = self.grip(brick, at, top)
         except Firm as e:
-            if wrong:
-                self.give_up(brick, f"{ASK}: {wrong}, and it holds on. Take it off by hand and lay it with the loose bricks of the same arm")
+            if wrong or other:
+                self.give_up(brick, f"{ASK}: {wrong or other}, and it holds on. Take it off by hand and lay it with the loose bricks of the same arm")
             p.log(f"  {e}: it stays; pressing it instead")
             T_on = self.over(brick, top + TIP_CLEARANCE)[0]
             p.gripper.move(0, speed=100)
@@ -1327,7 +1329,7 @@ class Builder:
                             return T
                 except (VisionError, LimitError, BuildError) as why:
                     self.p.log(f"  that one is no use: {why}")
-            self.give_up(brick, f"{ASK}: {e}. Lay one flat with the loose bricks of the same arm")
+            self.give_up(brick, f"{ASK}: {e}" + (". Lay one flat with the loose bricks of the same arm" if "no spare" in str(e) else ""))
 
     def meant_for_later(self, brick: Brick) -> list[Loose]:
         """Loose bricks of the same kind that other bricks of the plan were to get."""
@@ -1356,9 +1358,9 @@ class Builder:
                     break
             if n > 1 and pictures:
                 found, share = self.see_strays(brick, pictures)
+                # One that couldn't be picked up before isn't what is looked for: with it counted, the looking ended before the plate was seen.
+                found = [f for f in found if all(np.linalg.norm(f - g.at(*o)) >= 0.020 for o in self.strays)]
         for rough in found:
-            if any(np.linalg.norm(rough - g.at(*o)) < 0.020 for o in self.strays):
-                continue                                  # one that couldn't be picked up before
             try:
                 return self.look_on(brick, at=rough, top=self.plate_z)      # raises if it can't be made out: then nothing goes on
             except Missing as e:                          # only a reflection
@@ -1450,11 +1452,14 @@ class Builder:
     def fresh(self, brick: Brick) -> np.ndarray:
         """Another loose brick of the kind, in the hand. The flange pose for putting it down."""
         self.claim(brick)
+        why = "there is no spare " + " ".join(filter(None, (brick.colour, "2x2" if brick.size == (2, 2) else "2x4"))) + " brick left"
         while (s := next((s for s in self.spares if fits(brick, s)), None)) is not None:
             self.spares = [o for o in self.spares if o is not s]
             try:
                 at = self.look_at(s.xy)
                 if not self.plans(brick, at.center, at.yaw, at.studs):
+                    if not brick.finger_turns(self.before(brick)):
+                        why = "the fingers don't fit beside its place any more, so it has to be put on by hand"
                     continue
                 self.restock(at)
                 self.source = at
@@ -1464,7 +1469,7 @@ class Builder:
                 continue
             if T is not None:
                 return T
-        raise BuildError("there is no spare " + " ".join(filter(None, (brick.colour, "2x2" if brick.size == (2, 2) else "2x4"))) + " brick left")
+        raise BuildError(why)
 
     def go_on(self, brick: Brick, hand: tuple[str, np.ndarray], loose: Loose | None = None) -> Placed:
         """Finish a brick a stopped run left in the hand, or put down but not pressed yet. loose: where it was fetched."""

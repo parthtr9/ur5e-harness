@@ -4,18 +4,15 @@ and cameras are stand-ins. Measures the gap between the arms all the way through
     python tests/rehearse_two.py [--fast 2] [--speed 0.8] [--error 0.4,-0.3] [--spots right:x,y;... in bench cm]
                                  [--trouble 4:aside,2:miss] [--breaks 30,60]
 
---trouble N:KIND[*TIMES],... makes brick N of the design go wrong that many times (1; x for always):
-  miss    it sits crooked in the jaws, so its studs are never found         drop   it falls while being lifted off the table
-  slip    it slips out of the fingers during the search                     none   the loose brick is gone when the hand gets there
-  aside   it comes off the studs as the hand opens, and lies beside them    high   one end stays 1 mm up until both ends are pressed
-  shift   wrong place but all the way down, seen only by the camera         late   the same, but only once the whole model stands
-  fall    it slips out on the way and lands on the table                   tumble it slips out on the way and lands on the plate
-  side    the same, but it lies on its side there, so no hand can take it
-  bump    it meets an edge on the way down                                  hard    the push that seats it gets too strong
-  catch   beside another brick: a stud's edge catches it before it has slid over to its place
-  colour  the wrong colour was fetched (needs a design with colours)        lost   it is gone from the plate once the model stands
+--trouble N:KIND[*TIMES],... makes brick N of the design go wrong that many times (x for always; left out: what USUAL says, else once).
+The kinds, what each needs and how the build must end stand in EXPECT, NEEDS and ABOUT below.
+
+    python tests/rehearse_two.py --list-kinds       prints them as JSON at once: [{"kind", "expect": "finishes"|"asks", "needs", "about"}]
+
+The last line but one is RESULT, for people; the last one RESULT_JSON {...}, for programs.
 """
 import argparse
+import json
 import os
 import sys
 import tempfile
@@ -24,6 +21,67 @@ import time
 import types
 from pathlib import Path
 from types import SimpleNamespace
+
+# How a build with that trouble must end. finishes: every brick on, by itself; asks: PLEASE HELP, both arms home.
+EXPECT = {
+    "miss": "finishes", "slip": "finishes", "aside": "finishes", "high": "finishes", "stiff": "finishes", "again": "finishes",
+    "drop": "finishes", "none": "finishes", "fall": "finishes", "tumble": "finishes", "side": "finishes", "long": "finishes",
+    "bump": "finishes", "hard": "finishes", "catch": "finishes", "colour": "asks", "misread": "finishes", "shift": "asks",
+    "late": "finishes", "lost": "finishes", "borrow": "finishes", "nospare": "asks", "blocked": "finishes", "apart": "finishes",
+    "light": "finishes", "break": "finishes", "cut": "finishes", "reach": "finishes",
+    "standoff": "finishes",
+}
+# What brick N has to be like, or the trouble can't happen to it (then RESULT_JSON lists it under not_happened). Several: with commas.
+#   neighbour  exactly one end of it adjoins a brick that is on      layer>=2  no brick of the two lowest layers comes after it
+#   spare      a loose brick of its kind on its arm's side that no other brick is to get
+#   later      its arm places another one of the same colour and size after it
+#   turn       the brick just before it is the other arm's, and its own arm has placed one before that in the same run
+#   other      the other arm still has a brick to place after it
+#   top        nothing lies on it in the finished model              empty     the build starts from an empty plate (no --on)
+#   coloured   the design says its colour
+#   free       with the whole model standing the fingers still fit beside it (Brick.finger_turns of all others isn't empty), and no
+#              taller brick stands within two studs, so that its top can be felt
+NEEDS = {
+    "none": "spare", "side": "layer>=2,spare", "long": "layer>=2,spare,other", "catch": "neighbour", "colour": "coloured,spare,top",
+    "late": "top,free", "lost": "top,spare,free", "borrow": "later", "nospare": "later", "blocked": "turn", "light": "empty", "reach": "spare", "standoff": "turn",
+}
+ABOUT = {
+    "miss": "it sits crooked in the jaws, so its studs are never found",
+    "slip": "it slips out of the fingers during the search",
+    "aside": "it comes off the studs as the hand opens, and lies beside them",
+    "high": "one end stays 1 mm up until both ends are pressed",
+    "stiff": "it sits 1.4 mm high through three repairs, and goes down when it is pressed after the automatic second start",
+    "again": "its studs aren't found four times running: the build gives up and starts afresh by itself, once",
+    "drop": "it falls while being lifted off the table",
+    "none": "the loose brick is gone when the hand gets there",
+    "fall": "it slips out on the way and lands on the table",
+    "tumble": "it slips out on the way and lands flat on the plate",
+    "side": "it slips out on the way and lies on its side on the plate, where no hand can take it",
+    "long": "the same, and the program breaks; after the restart the search takes longer than the other arm's patience",
+    "bump": "it meets an edge on the way down",
+    "hard": "the push that seats it gets too strong",
+    "catch": "a stud's edge catches it before it has slid over to the brick beside it",
+    "colour": "the wrong colour was fetched and pressed on: nobody pulls at it, a person is asked",
+    "misread": "it is right, but the camera says every time that it is 10 mm off: it has to stay where it is",
+    "shift": "it went all the way down on the wrong studs and holds on: a person is asked, and nobody pulls at it",
+    "late": "it is knocked off its place once the whole model stands",
+    "lost": "it is gone from the plate once the whole model stands",
+    "borrow": "it is gone and so are the spares: takes one meant for later; before that one is needed, somebody lays another on the table",
+    "nospare": "the same, but nobody lays another: a person is asked, and only once that kind has run out",
+    "blocked": "its arm, brick in hand, is in the other one's way, and the straight way home passes the other arm at 42 mm",
+    "apart": "the two arms see the plate 1.6 mm apart",
+    "light": "in the first round of pictures the overhead camera can't make out the plate",
+    "break": "the link breaks while the brick is carried to its place, and the program starts again",
+    "cut": "it comes off the studs, and the program breaks while that is being put right",
+    "reach": "the arm's controller refuses to go down to the loose brick, though it was in reach on paper",
+    "standoff": "both arms are about to start a move that the other one is in the way of, and neither is waiting for its turn",
+}
+ALWAYS = 10 ** 6
+USUAL = {"stiff": 4, "again": 4, "misread": ALWAYS}         # as often as it takes, or as it was with the real arms
+
+if "--list-kinds" in sys.argv:                            # before the slow imports: other programs ask this
+    print(json.dumps([{"kind": k, "expect": e, "needs": NEEDS.get(k), "about": ABOUT[k]} for k, e in EXPECT.items()], indent=1))
+    sys.exit()
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 os.environ.pop("URCELL_WORKER", None)
@@ -53,6 +111,7 @@ ap.add_argument("--bricks", default="99", help="stop after this many")
 ap.add_argument("--sag", type=float, default=0.004, help="rad, how the right arm differs from the nominal one")
 ap.add_argument("--alone", action="store_true", help="first the right arm presses one brick by itself")
 ap.add_argument("--trouble", default="", help="see above")
+ap.add_argument("--list-kinds", action="store_true", help="print every kind of trouble as JSON, and nothing else")
 ap.add_argument("--on", default="", metavar="N,N", help="these bricks of the design are on the plate already")
 ap.add_argument("--blind", action="store_true", help="the camera can't tell bricks on the plate apart, as with one colour side by side")
 ap.add_argument("--pictures", default=tempfile.mkdtemp(), help="where the pictures of each check go")
@@ -61,18 +120,42 @@ TROUBLE = {}
 for x in filter(None, opt.trouble.split(",")):
     n, kind = x.split(":")
     kind, _, times = kind.partition("*")
-    TROUBLE.setdefault(int(n) - 1, {})[kind] = 10 ** 6 if times == "x" else int(times or 1)
+    if kind not in EXPECT:
+        sys.exit(f"--trouble: there is no kind '{kind}'; see --list-kinds")
+    TROUBLE.setdefault(int(n) - 1, {})[kind] = ALWAYS if times == "x" else int(times or USUAL.get(kind, 1))
 
 
-def goes_wrong(brick, *kinds):
+ASKED = {(n, k) for n, t in TROUBLE.items() for k in t}   # what is to go wrong, and what did
+HAPPENED = set()
+
+
+def due(brick, *kinds):
     """Is it time for one of these? Counts it."""
     t = TROUBLE.get(DESIGN.index(brick), {}) if brick is not None else {}
     for k in kinds:
         if t.get(k, 0) > 0:
             t[k] -= 1
-            print(f"*** brick {DESIGN.index(brick) + 1}: {k}", flush=True)
             return k
     return None
+
+
+def happened(brick, kind):
+    HAPPENED.add((DESIGN.index(brick), kind))
+    print(f"*** brick {DESIGN.index(brick) + 1}: {kind}", flush=True)
+    return kind
+
+
+def goes_wrong(brick, *kinds):
+    k = due(brick, *kinds)
+    return k and happened(brick, k)
+
+
+def whole_build(kind):
+    """For trouble that belongs to no brick."""
+    n = next((n for n, t in TROUBLE.items() if t.get(kind)), None)
+    if n is not None:
+        happened(DESIGN[n], kind)
+    return n is not None
 
 
 ERROR = np.array([float(x) for x in opt.error.split(",")]) / 1000
@@ -84,6 +167,7 @@ CLUTCH = 18.0                                             # N a brick holds on w
 # (measured 2026-12-23: right 4.1, 1.2, 1.9 mm; left 0.1, 0.4, 0.2 mm).
 OFF = {"left": np.array([0.0005, 0.0002, 0, 0, 0, 0]), "right": np.array([0.004, opt.sag, 0, 0, 0, 0])}
 cfg, placed, sims, wrong = load_config(), [], {}, []
+BUILDERS, EMPTY, REPEATS = {}, set(), []                  # name -> its builder; places felt to be empty; what was measured again for nothing
 DESIGN = U.load_design(opt.design)
 PHOTO = np.zeros((720, 1280, 3), np.uint8)
 if opt.photo:
@@ -127,6 +211,7 @@ class Robot:
         self.brick, self.hand, self.held, self.beside = None, 0.0, None, 0.0
         self.crooked, self.slips = np.zeros(2), False
         self.known = list(self.loose)
+        self.refused = None                               # table xy where the controller won't let it go down
 
     def fk(self, q): return nominal_fk(np.asarray(q) + OFF[self.name])
 
@@ -148,7 +233,8 @@ class Robot:
             if self.move is None:
                 return self.q, np.zeros(6)
             way, at, length, v, a, t0 = self.move
-            t = (time.perf_counter() - t0) * opt.fast
+            # Pushing until something is felt: no more than twice as fast, or on a busy computer it stops up to 1 mm late (2026-12-28).
+            t = (time.perf_counter() - t0) * (min(opt.fast, 2.0) if v <= U.FEEL_SPEED else opt.fast)
             up = min(v / a, np.sqrt(length / a))
             top, whole = a * up, 2 * up + max(0.0, length - a * up * up) / (a * up)
             if t >= whole:
@@ -204,7 +290,9 @@ class Robot:
     def getActualQd(self): return self.now()[1]
     def getActualTCPPose(self): return to_pose(self.fk(self.now()[0]) @ T_FT)
     def isJointsWithinSafetyLimits(self, q): return True
-    def isPoseWithinSafetyLimits(self, p): return True
+    def isPoseWithinSafetyLimits(self, p):
+        x, y, z = (inverse(self.cal.T_base_table) @ np.r_[p[:3], 1])[:3]
+        return self.refused is None or z > 0.10 or float(np.hypot(x - self.refused[0], y - self.refused[1])) > 0.03
     def getAsyncOperationProgressEx(self):
         self.now()
         return SimpleNamespace(isAsyncOperationRunning=lambda: self.move is not None)
@@ -251,6 +339,8 @@ class Robot:
                 spot, under, on = self.lay
                 up = z - W.TIP_CLEARANCE - under
                 if up > 0.004:
+                    if on:
+                        wrong.append(f"{self.name} pulled off a brick that held on")
                     on = False                            # it has come off
                     self.lay = (spot, under, on) if z - W.TIP_CLEARANCE < self.top + BRICK * self.layer + 0.004 else None
                 if self.lay is not None:                  # one that is really on pulls back until it comes off
@@ -271,7 +361,7 @@ class Robot:
                     h, b = self.top + p["layer"] * BRICK + BRICK + STUD - p["sunk"], p
                     break
             f = max(0.0, (h - z) * STIFF)
-            if b and f > 25 and b["sunk"] < STUD:
+            if b and f > 25 and b["sunk"] < STUD and not b.get("stiff"):
                 if b.get("stuck"):                        # each end has to be pressed by itself
                     k = 0 if b["b"].cols >= b["b"].rows else 1
                     b["stuck"].discard(int(np.sign(np.round((c[k] - b["mid"][k]) * 2))))
@@ -299,16 +389,24 @@ class Jaws:
             r.loose.append(r.held._replace(xy=r.tip()[:2] + [0.006, -0.004], yaw=r.across() + r.hand + 0.2))
             r.known = list(r.loose)
         if r.holding and getattr(r, "loses", None) and r.tip()[2] > 0.05 and np.abs(r.cell(r.tip()[:2]) - 15.5).max() < 17:
-            if r.loses in ("tumble", "side"):
-                placed.append(dict(mid=np.array([15.5, 23.0]), layer=0, sunk=0.0, half=r.half(), yaw=0.5, b=r.brick, was=r.held, fallen=True, side=r.loses == "side"))
+            if r.loses in ("tumble", "side", "long"):
+                placed.append(dict(mid=np.array([15.5, 23.0]), layer=0, sunk=0.0, half=r.half(), yaw=0.5, b=r.brick, was=r.held, fallen=True, side=r.loses != "tumble"))
+                if r.loses == "long":
+                    BREAK_AT.add(r.brick)
+                    LONG.add(r.brick)
             else:
-                home = turned(W.T_table_bench(r.cal), studs.Seen(np.array([0.60, -0.20] if r.name == "left" else [-0.09, -0.25]), yaw=0.0)).xy
-                spots = [home + np.array([i, j]) * 0.02 for i in range(-4, 5) for j in range(-4, 5)]
-                spot = max(spots, key=lambda s: min(min(np.linalg.norm(o.xy - s) for o in r.loose), 0.06) - 0.1 * np.linalg.norm(s - home))
-                r.loose.append(r.held._replace(xy=spot, yaw=0.8))
-                r.known = list(r.loose)
+                self.lay_one()
             r.loses, r.holding = None, False
         return self.s()
+
+    def lay_one(self):
+        """One like the brick in the hand comes to lie on a free place on the table."""
+        r = self.r
+        home = turned(W.T_table_bench(r.cal), studs.Seen(np.array([0.60, -0.20] if r.name == "left" else [-0.09, -0.25]), yaw=0.0)).xy
+        spots = [home + np.array([i, j]) * 0.02 for i in range(-4, 5) for j in range(-4, 5)]
+        spot = max(spots, key=lambda s: min(min((np.linalg.norm(o.xy - s) for o in r.loose), default=1.0), 0.06) - 0.1 * np.linalg.norm(s - home))
+        r.loose.append(r.held._replace(xy=spot, yaw=0.8))
+        r.known = list(r.loose)
 
     def s(self):
         if getattr(self.r, "on_side", False):             # as measured on 2026-12-28
@@ -330,13 +428,17 @@ class Jaws:
             if off(lies, r.plate.yaw + b.turn, b.size == (2, 2)) > np.radians(2):
                 wrong.append(f"{r.name} turned {b} wrongly")
             p = dict(mid=np.array(r.target), layer=r.layer, sunk=r.sunk, half=r.half(), yaw=0.0, b=b, was=r.held)
-            kind = goes_wrong(b, "aside", "high", "shift")
-            if kind == "aside":
+            kind = goes_wrong(b, "aside", "cut", "high", "stiff", "shift")
+            if kind == "cut":
+                BREAK_AT.add(b)
+            if kind in ("aside", "cut"):
                 beside = [o["mid"] - p["mid"] for o in placed if o["layer"] == p["layer"]]       # not into a neighbour
                 away = -np.sign(sum((d for d in beside if np.abs(d).max() < 4.5), np.zeros(2))[0]) or 1
                 p.update(mid=p["mid"] + [0.4 * away, 0.6], sunk=0.0, yaw=np.radians(6))
             if kind == "high":
                 p.update(sunk=STUD - 0.001, stuck={1, -1} if b.size[0] > 2 else {1})
+            if kind == "stiff":                           # brick 8, 2026-12-28; nobody knows what held it up
+                p.update(sunk=STUD - 0.0014, stiff=True)
             if kind == "shift":
                 p.update(mid=p["mid"] + ([0, 1] if b.cols >= b.rows else [1, 0]))
             placed.append(p)
@@ -356,13 +458,23 @@ class Jaws:
         near = [k for k, s in enumerate(r.loose) if np.linalg.norm(s.xy - [x, y]) < 0.004]
         r.closed, r.sunk = True, 0.0
         r.holding = bool(near) and abs(z - W.TIP_CLEARANCE) < 0.002
-        if r.holding and goes_wrong(r.brick, "none"):
+        if r.holding and (gone := goes_wrong(r.brick, "none", "borrow", "nospare")):
             r.loose.pop(near[0])
+            if gone != "none":                            # and every spare the program knows of
+                b = BUILDERS[r.name]
+                if gone == "nospare":                     # and those it doesn't know of: only what later bricks are to get is left
+                    later = [x.center for x in b.meant_for_later(r.brick)]
+                    r.loose = [s for s in r.loose if not U.fits(r.brick, s) or any(np.linalg.norm(x - s.xy) < 0.012 for x in later)]
+                r.loose = [s for s in r.loose if not any(U.fits(r.brick, x) and np.linalg.norm(x.xy - s.xy) < 0.012 for x in b.spares)]
+                r.lay_another = gone == "borrow"
             r.known, r.holding = list(r.loose), False
         r.beside, a = 0.0, r.across()
         beside = lambda p: np.array([[np.cos(a), np.sin(a)], [-np.sin(a), np.cos(a)]]) @ ([x, y] - r.flat(p["mid"]))
         on = [p for p in placed if np.all(np.abs(beside(p)) < [0.0055, 0.004]) and abs(z - W.TIP_CLEARANCE - r.top - p["layer"] * BRICK) < 0.003]
         if on and on[0].get("side"):
+            on[0]["tried"] = on[0].get("tried", 0) + 1
+            if on[0]["tried"] > 1:
+                REPEATS.append(f"{r.name} gripped the same brick on its side again")
             r.on_side, on = True, []
             print("*** the jaws close on a brick on its side", flush=True)
         if on and not near:                               # off the plate again
@@ -374,9 +486,9 @@ class Jaws:
                 if o is not p and o["layer"] >= p["layer"]:
                     u, d = np.array([np.cos(way - r.plate.yaw), np.sin(way - r.plate.yaw)]), o["mid"] - r.cell(np.array([x, y]))
                     grid = [d + np.array([i, j]) * (o["half"] - 0.2) for i in np.linspace(-1, 1, 9) for j in np.linspace(-1, 1, 9)]
-                    if any(abs(v @ u) * PITCH < 0.010 and abs(v @ [-u[1], u[0]]) * PITCH < 0.029 for v in grid):
+                    if any(abs(v @ u) * PITCH < 0.010 and U.BETWEEN < abs(v @ [-u[1], u[0]]) * PITCH < 0.029 for v in grid):     # between them is no finger
                         wrong.append(f"{r.name}'s fingers hit a brick on the plate")
-            if any(o["layer"] == p["layer"] + 1 and np.all(np.abs(o["mid"] - p["mid"]) < o["half"] + p["half"] - 0.4) for o in placed):
+            if any(o["layer"] == p["layer"] + 1 and np.all(np.abs(o["mid"] - p["mid"]) < o["half"] + p["half"] - 0.45) for o in placed):
                 wrong.append(f"{r.name} pulled a brick out from under another")
             r.lay = (np.array([x, y]), z - W.TIP_CLEARANCE, p["sunk"] > 0.0012 and not p.get("stuck"))
             r.was_on = p
@@ -394,12 +506,16 @@ class Jaws:
                      for p in np.linspace(-0.5, 0.5, 9) * o.studs[0] for w in np.linspace(-0.5, 0.5, 5) * o.studs[1]]
                 if any(abs(v @ u) < 0.010 and abs(v @ [-u[1], u[0]]) < 0.029 for v in d):
                     wrong.append(f"{r.name}'s fingers hit the {o.colour} brick next to a {r.held.colour} one")
+            if getattr(r, "lay_another", False):
+                r.lay_another = False
+                self.lay_one()
+                print("*** somebody lays another one on the table", flush=True)
             if goes_wrong(r.brick, "colour"):
                 r.held = r.held._replace(colour="green")
         if r.holding:
-            r.crooked = np.array([0.45, 0.0]) if goes_wrong(r.brick, "miss") else np.zeros(2)       # 3.6 mm: past the search
+            r.crooked = np.array([0.45, 0.0]) if goes_wrong(r.brick, "miss", "again") else np.zeros(2)       # 3.6 mm: past the search
             r.slips = bool(goes_wrong(r.brick, "slip"))
-            r.loses = goes_wrong(r.brick, "fall", "tumble", "side")
+            r.loses = goes_wrong(r.brick, "fall", "tumble", "side", "long")
             r.falls = not (on and not near) and bool(goes_wrong(r.brick, "drop"))
         time.sleep(0.3)
         return self.state()
@@ -436,13 +552,30 @@ A.Dashboard, G.Gripper, vision.Camera = Dash, Jaws, Lens
 W.PICTURES = Path(opt.pictures)
 if not opt.photo:
     from urcell import stock
-    stock.Cell.plate_shift, stock.Cell.left_over = lambda *a: (0.0, 0.0), lambda *a: []
+    stock.Cell.plate_shift, stock.Cell.left_over = lambda c, image: None if image.min() == 255 else (0.0, 0.0), lambda *a: []
+if not opt.on and whole_build("light"):
+    from urcell import stock
+    blinded, look_at_plate = [5], stock.Cell.plate_shift   # a round is five pictures (build_two.plate_place)
+
+    def glaring(cell, image):
+        """All white where it should tell the plate from the wood."""
+        blinded[0] -= 1
+        return look_at_plate(cell, np.full_like(image, 255) if blinded[0] >= 0 else image)
+    stock.Cell.plate_shift = glaring
 manip_cli._tcp_offset, W.save_plate = lambda arm: T_FT, lambda **_: None
 W.learned_offset = lambda name: (0.0, 0.0)             # what the real camera gets wrong, the stand-in does not
 studs.coloured_bricks = lambda *a: [s for r in sims.values() for x in list(r.loose) if x.studs in a[4]             # those lying there now
                                     for s in [turned(inverse(W.T_table_bench(r.cal)), x)]]
 W.TwoNotes.__init__.__defaults__ = (Path(tempfile.mkdtemp()) / "two.json",)
-W.TurnBuilder._see_studs = lambda b, near: b.p.sleep(0.4) or U.Grid(b.plate.origin, b.plate.yaw, 90, 0.0002, 1.0)
+APART = whole_build("apart")
+
+
+def seen_off(b):                                          # m, table frame: how far off this arm sees everything on the plate
+    way = np.array([np.cos(b.plate.yaw), np.sin(b.plate.yaw)])
+    return way * (0.0008 if b.p.arm.name == "left" else -0.0008) * APART
+
+
+W.TurnBuilder._see_studs = lambda b, near: b.p.sleep(0.4) or U.Grid(b.plate.origin + seen_off(b), b.plate.yaw, 90, 0.0002, 1.0)
 glare = {"left": 1, "right": 1}                       # one bad picture each
 
 
@@ -472,7 +605,10 @@ def see_on(b, brick, want, top):                          # the wrist camera ove
     if not same:
         raise U.Missing(f"there is no {brick.colour or 'blue'} brick there")
     p = min(same, key=lambda p: np.linalg.norm(p["mid"] - brick.middle))
-    return Loose(r.flat(p["mid"]) + [0.0005, 0.0], r.plate.yaw + p["b"].turn + p["yaw"], 0.9, p["was"].colour, p["b"].size)
+    if p["b"] == brick and off_by(p) < 0.05 and goes_wrong(brick, "misread"):          # brick 13, 2026-12-28: 10.0 mm along it, 1.5 across
+        a = r.plate.yaw + brick.turn
+        return Loose(r.flat(p["mid"]) + np.array([[np.cos(a), -np.sin(a)], [np.sin(a), np.cos(a)]]) @ [-0.010, 0.0015], a, 0.9, p["was"].colour, brick.size)
+    return Loose(r.flat(p["mid"]) + seen_off(b) + [0.0005, 0.0], r.plate.yaw + p["b"].turn + p["yaw"], 0.9, p["was"].colour, p["b"].size)
 
 
 W.TurnBuilder._see_on = see_on
@@ -490,8 +626,142 @@ for how in ("_put", "place"):
     def aimed(b, brick, x, real=getattr(W.TurnBuilder, how)):
         r = sims[b.p.arm.name]
         r.layer, r.target, r.brick = brick.layer, np.array(brick.middle), brick
+        BUILDERS[b.p.arm.name] = b
+        if real.__name__ == "place" and goes_wrong(brick, "reach"):
+            r.refused = np.array(x.center)
+        if real.__name__ == "_put":
+            EMPTY.discard(brick)
+            if goes_wrong(brick, "break"):
+                breaks.insert(0, time.perf_counter() - began + 1.0 / opt.fast)
         return real(b, brick, x)
     setattr(W.TurnBuilder, how, aimed)
+feel_for = W.TurnBuilder.touch
+
+
+def touching(b, brick):
+    try:
+        return feel_for(b, brick)
+    except U.Missing:
+        if brick in EMPTY:
+            REPEATS.append(f"the empty place of brick {DESIGN.index(brick) + 1} was felt again")
+        EMPTY.add(brick)
+        raise
+
+
+W.TurnBuilder.touch = touching
+BREAK_AT, LONG, WAITING = set(), set(), {}               # bricks: the program breaks once one is put right; its search takes long; name -> waits for its turn
+in_turn, look_over = W.Turns.enter, W.TurnBuilder.fallen
+
+
+def waiting(turns, name, *a, **kw):
+    WAITING[name] = time.monotonic()
+    try:
+        return in_turn(turns, name, *a, **kw)
+    finally:
+        WAITING.pop(name, None)
+
+
+def fallen(b, brick):
+    """The other arm's patience runs out while this one looks over the plate; shortened, not to rehearse 90 s."""
+    if brick in LONG and K.started_again():
+        LONG.discard(brick)
+        other, t0 = next(n for n in sims if n != b.p.arm.name), time.monotonic()
+        while other not in WAITING and time.monotonic() - t0 < 60:
+            b.p.sleep(0.05)
+        if other in WAITING:
+            W.PATIENCE, usual = 2.0, W.PATIENCE
+            b.p.sleep(4.0)
+            W.PATIENCE = usual
+            print(f"*** {b.p.arm.name} searched twice as long as {other} is patient", flush=True)
+        else:
+            HAPPENED.discard((DESIGN.index(brick), "long"))
+    return look_over(b, brick)
+
+
+W.Turns.enter, W.TurnBuilder.fallen = waiting, fallen
+HOLDUP = {}                                               # name -> [the brick in its hand, is the first move still to be refused, where it stands], while it is in the way
+wait_at_plate, way_of, cross, start_path = W.TurnBuilder._at_plate, W.travel, W.TwoGuard.crossing, W.TwoGuard.check_paths
+in_the_way = W.TwoGuard.blocks
+
+
+def straight_home(name, path):
+    path = np.atleast_2d(path)
+    return np.abs(path[0] - HOLDUP[name][2]).max() < 0.02 and np.abs(path[-1] - PoseStore(REAL_FILE).get(name, "home")).max() < 0.02
+
+
+def at_plate(b, brick):
+    if sims[b.p.arm.name].holding and due(brick, "blocked"):
+        HOLDUP[b.p.arm.name] = [brick, True, sims[b.p.arm.name].now()[0]]
+    try:
+        return wait_at_plate(b, brick)
+    finally:
+        HOLDUP.pop(b.p.arm.name, None)
+
+
+def crossing(g, name, path):
+    return "left gripper and right wrist 2 42 mm apart" if name in HOLDUP and straight_home(name, path) else cross(g, name, path)
+
+
+def check_paths(g, paths):
+    name = next(iter(paths))
+    if name in HOLDUP and (HOLDUP[name][1] or straight_home(name, paths[name])):         # the first way is refused in any case
+        HOLDUP[name][1] = False
+        raise A.LimitError("the arms block each other: this move would bring left gripper and right wrist 2 42 mm apart")
+    return start_path(g, paths)
+
+
+def travel(cfg, b, goal, speed):
+    if STANDOFF and np.abs(goal - PoseStore(REAL_FILE).get(b.p.arm.name, "home")).max() < 1e-6:
+        TROUBLE[DESIGN.index(STANDOFF.pop())]["standoff"] = 1       # one goes home for another reason, waiting for its turn, say: not this trouble, so once more later
+    way_of(cfg, b, goal, speed)
+    if b.p.arm.name in HOLDUP and np.abs(goal - PoseStore(REAL_FILE).get(b.p.arm.name, "home")).max() < 1e-6:
+        happened(HOLDUP.pop(b.p.arm.name)[0], "blocked")
+        print(f"*** {b.p.arm.name} made way, brick in hand", flush=True)
+
+
+def leave(turns, name, brick=None):
+    """The hand at the plate can't get away past the arm in its way, so that arm's turn doesn't come before it made way."""
+    t0 = time.monotonic()
+    while set(HOLDUP) - {name} and time.monotonic() - t0 < 15:
+        turns.guard.check_halt()
+        turns.guard.sleep(0.05)
+    give_back(turns, name, brick)
+
+
+give_back, W.Turns.leave = W.Turns.leave, leave
+W.TurnBuilder._at_plate, W.travel, W.TwoGuard.crossing, W.TwoGuard.check_paths = at_plate, travel, crossing, check_paths
+STANDOFF = []                                             # the brick, while no arm may start because of the other; ends when one is sent away
+too_near, set_off, leave_it = Scene.trouble, W.TurnPicker.joint_move, W.TurnBuilder.make_way
+
+
+def trouble(scene, paths, gap, *a, **kw):                 # only TwoGuard.check_paths asks with every
+    if STANDOFF and kw.get("every") and len(paths) > 1:
+        return "left gripper and right wrist 2 42 mm apart"
+    return too_near(scene, paths, gap, *a, **kw)
+
+
+def joint_move(p, options, what):
+    b = BUILDERS.get(p.arm.name)
+    if b is not None and b.p is p and b._for is not None and not p.at_plate() and due(b._for, "standoff"):
+        if set(WAITING) - {p.arm.name}:                   # it waits for this hand to be off the plate, and sets off as soon as it is
+            set_off(p, [b.shifted(T, z=0.04) for T in options], what)
+            t0 = time.monotonic()
+            while set(WAITING) - {p.arm.name} and time.monotonic() - t0 < 20:
+                p.sleep(0.02)
+        STANDOFF.append(b._for)
+    return set_off(p, options, what)
+
+
+def make_way(b):
+    brick = STANDOFF.pop() if STANDOFF else None
+    leave_it(b)
+    if brick is not None:
+        happened(brick, "standoff")
+        print(f"*** {b.p.arm.name} went home, waited and came back", flush=True)
+
+
+Scene.trouble, W.TurnPicker.joint_move, W.TurnBuilder.make_way = trouble, joint_move, make_way
+W.TwoGuard.blocks = lambda g, name: name in HOLDUP or in_the_way(g, name)
 CUTS = {int(x.split(":")[0]): float(x.split(":")[1]) for x in opt.cut.split(",") if x}
 counts, count = [], W.TurnBuilder.count
 
@@ -499,6 +769,9 @@ counts, count = [], W.TurnBuilder.count
 def counted(b, brick, why):
     count(b, brick, why)
     counts.append(why)
+    if brick in BREAK_AT:
+        BREAK_AT.discard(brick)
+        breaks.insert(0, time.perf_counter() - began + 3.0 / opt.fast)
     if len(counts) in CUTS:
         breaks.insert(0, time.perf_counter() - began + CUTS[len(counts)] / opt.fast)
 
@@ -541,6 +814,19 @@ def hard(b, down, force, zero, *a, **kw):
 
 W.TurnBuilder.feel, W.TurnBuilder.push = bumping, hard
 from urcell import keep_going as K
+SAID, whole_run = [""], W.run                             # the last error
+
+
+def run(a):
+    SAID[0] = ""
+    try:
+        return whole_run(a)
+    except Exception as e:
+        SAID[0] = str(e)
+        raise
+
+
+W.run = run
 K.is_worker, K.watch_links, K.finish = lambda: True, lambda: None, lambda code: None      # in this process, unsupervised
 
 breaks, began = [float(x) for x in opt.breaks.split(",") if x], time.perf_counter()
@@ -565,13 +851,16 @@ while True:
             afresh = 1
             print("=== gave up on a brick; starting afresh, once", flush=True)
             K.started_again = K.tries_anew = lambda: True
+            for p in placed:
+                if p.pop("stiff", False):                 # felt lightly it read 1.2 mm; here everything reads 0.3 to 0.4 too high
+                    p.update(sunk=STUD - 0.0008)
             continue
         break
     except RuntimeError as e:
         for x in sims.values():
             x.halt()
         print(f"=== {e}; heights " + ", ".join(f"{n} {x.tip()[2] * 1000:.0f} mm{' holding' if x.holding else ''}" for n, x in sims.items()), flush=True)
-        K.started_again = lambda: True
+        K.started_again, K.tries_anew = lambda: True, lambda: False
 over.set()
 t.join()
 scene = Scene.load(cfg)
@@ -590,3 +879,8 @@ hands = " ".join(f"{n} hand {x.tip()[2] * 1000:.0f} mm up{' holding' if x.holdin
 print(f"RESULT exit {code}; bricks on {len(placed)} of {len(DESIGN)}, right {good}, all in {all(abs(p['sunk'] - STUD) < 1e-4 for p in placed)}; {hands} {'WRONG: ' + '; '.join(wrong) if wrong else 'all turned and coloured right'}; smallest gap anywhere "
       f"{min(gap) * 1000:.0f} mm ({label[i]}, at {trace[i][0] - trace[0][0]:.0f} s of {trace[-1][0] - trace[0][0]:.0f}); both moving "
       f"{both.mean():.0%} of the time; most force {max(r.worst for r in sims.values()):.0f} N")
+print("RESULT_JSON " + json.dumps(dict(
+    exit=int(code), on=len(placed), of=len(DESIGN), right=int(good), all_in=all(abs(p["sunk"] - STUD) < 1e-4 for p in placed), wrong=wrong,
+    smallest_gap_mm=round(min(gap) * 1000, 1), most_force_N=round(float(max(r.worst for r in sims.values())), 1), asked=U.ASK in SAID[0],
+    repeats_measuring=len(REPEATS), repeats=REPEATS, error=SAID[0], repairs=len(counts), started_again=bool(K.started_again()),
+    happened=sorted(f"{n + 1}:{k}" for n, k in HAPPENED), not_happened=sorted(f"{n + 1}:{k}" for n, k in ASKED - HAPPENED))), flush=True)

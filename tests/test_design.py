@@ -64,7 +64,7 @@ def test_examples_become_designs_that_build_two_reads(stock, tmp_path, model, br
 
 
 def test_solid_block_is_refused_with_a_reason(stock):
-    with pytest.raises(BuildError, match=r"no building order works: brick 1 .* right beside brick 2 .*nearly 3 free studs(.|\n)*works without brick 2 .* brick 3"):
+    with pytest.raises(BuildError, match=r"no building order works: brick 1 .* right beside brick 2 .*nearly 3 free studs(.|\n)*works without these 2: brick 2 .* brick 3"):
         D.plan("block", D.load_model(MODELS / "solid_block.yaml")[1], stock())
 
 
@@ -224,3 +224,14 @@ def test_command(stock, tmp_path, monkeypatch, capsys):
     assert "no building order works" in capsys.readouterr().err
     assert D.main([str(out), "--stock", args[1], "--out", str(out)]) == 1 and out.read_bytes() == before
     assert D.main([str(MODELS / "wall.yaml"), "--stock", args[1], "--at", "30,6"]) == 1
+
+
+def test_the_bricks_that_dont_go_are_named_and_no_others():
+    """The house of the user's photos, 2026-12-25: roof bricks turned, side by side. All 36 bricks were named, the bottom ones too."""
+    at = lambda c, layer, colour: D.Part(D.Brick(c, 0, layer, 2, 4, colour))
+    wall = [D.Part(D.Brick(c, 1, 0, 4, 2, "brown")) for c in (0, 4, 8)]
+    parts = [*wall, *(at(c, 1, "red") for c in range(0, 12, 2)), *(at(c, 2, "red") for c in range(0, 12, 2))]
+    said = D.smallest_change(parts, D.take_apart([p.brick for p in parts])[1])
+    out = [i for i in range(len(parts)) if D.named(parts, i) in said]
+    assert "No single change" in said and not set(out) & {0, 1, 2} and 0 < len(out) < len(parts) - 3
+    assert D.works([p.brick for i, p in enumerate(parts) if i not in out])

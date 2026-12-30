@@ -38,7 +38,7 @@ import numpy as np
 from . import experience
 from .arm import CAN_MOVE, ArmError, LimitError, LinkDropped, MotionError
 from .build import (ASK, BRICK, HOVER, LEVEL, PLATE_FILE, PLATE_STUDS, TIP_CLEARANCE, Brick, Builder, BuildError, GaveUp, Missing, Placed,
-                    build_start, check_design, fits, is_down, learned_offset, load_design, plate_grid, rehearse, save_plate)
+                    build_start, check_design, fits, is_down, learned_offset, load_design, place_of, plate_grid, rehearse, save_plate)
 from .collision import PLAN_GAP, Guard, Scene, line
 from .config import REPO_ROOT
 from .geometry import inverse
@@ -54,6 +54,7 @@ STALE = 0.25                 # s without news from the other arm
 PATIENCE = 90.0              # s an arm waits for the other to get out of the way, or for its turn
 YIELD_AFTER = 0.5            # s an arm waiting for its turn stands in the other one's way before it goes home meanwhile
 STUCK = 3.0                  # s both wait for each other before that is an error
+GIVE_WAY = 1.0               # s before that one of them goes out of the way, if it can
 MENDS, REPAIRS, ROUNDS = 3, 15, 4      # tries at putting one brick right, at all of them together (or one per brick of the design), and at going over the whole model
 PLATE_EXPOSURE = 23          # the overhead camera's, for seeing bricks on the plate (2026-12-25; left to itself it took 156)
 PICTURES = REPO_ROOT / "logs"
@@ -79,6 +80,10 @@ class Ended(Halted):
     """The other arm gave up on a brick: finish cleanly, there is no danger."""
 
 
+class InTheWay(LimitError):
+    """Both arms wait for each other, and this is the one to go out of the way."""
+
+
 # ----------------------------------------------------------------------------------------- keeping apart
 
 
@@ -95,6 +100,7 @@ class TwoGuard(Guard):
         self._mine = threading.local()
         self._way: dict[str, np.ndarray] = {}             # the path an arm is on, or about to start
         self._blocked: dict[str, bool] = {}
+        self._yields: dict[str, tuple] = {}               # arms that can go out of the way instead of this move; the highest does
         self._news: dict[tuple, tuple] = {}
         for arm in driven:
             self._hook(arm)
@@ -180,6 +186,9 @@ class TwoGuard(Guard):
                 stuck = (stuck or time.monotonic()) if both else None
                 if stuck and time.monotonic() - stuck > STUCK:
                     raise LimitError(f"the arms block each other: this move would bring {near}")
+                if stuck and time.monotonic() - stuck > GIVE_WAY and (mine := self._yields.get(name)):
+                    if all(mine > r for n, r in list(self._yields.items()) if n != name):
+                        raise InTheWay(f"the arms block each other: this move would bring {near}")
                 if time.monotonic() - t0 > PATIENCE:
                     raise LimitError(f"the other arm stayed in the way for {PATIENCE:.0f} s: this move would bring {near}")
                 if not said and time.monotonic() - t0 > 1.0:
@@ -188,6 +197,15 @@ class TwoGuard(Guard):
                 self.sleep(0.05)
         finally:
             self._blocked[name] = False
+
+    @contextmanager
+    def can_yield(self, name: str, rank: tuple):
+        """In here a move that ends in both arms waiting for each other raises InTheWay for the arm with the higher rank."""
+        self._yields[name] = rank
+        try:
+            yield
+        finally:
+            self._yields.pop(name, None)
 
     def crossing(self, name: str, path: np.ndarray) -> str | None:
         """What this path would come too near to, the other arm where it is now or on the path it is on. For choosing a way: check_paths
@@ -266,6 +284,35 @@ class Turns:
             self.cond.notify_all()
 
 
+class TurnPicker(Picker):
+    """A joint move that ends in both arms waiting for each other is planned again after one of them went out of the way. Until 2026-12-28
+    only an arm that waited for its turn made way, and two that were both about to start a move ended the build."""
+
+    make_way: Callable[[], None] | None = None            # home, and back when the other one is done at the plate
+    at_plate: Callable[[], bool] = staticmethod(lambda: False)
+
+    def joint_move(self, options: list[np.ndarray], what: str) -> np.ndarray:
+        guard, name, can = self.arm.guard, self.arm.name, True
+        if self.make_way is None or not isinstance(guard, TwoGuard):
+            return super().joint_move(options, what)
+        for _ in range(4):
+            try:
+                if not can:                               # it couldn't get away just now: the other one's turn to try
+                    can = True
+                    return super().joint_move(options, what)
+                with guard.can_yield(name, (not self.at_plate(), name)):                 # whoever works at the plate stays, if it can
+                    return super().joint_move(options, what)
+            except InTheWay as e:
+                self.log(f"  {e}: making way")
+                why = e
+                try:
+                    self.make_way()
+                except LimitError as e:
+                    self.log(f"  can't get out of the way: {e}")
+                    can = False
+        raise why
+
+
 class TurnBuilder(Builder):
     """One of the two arms. turns and order (each brick's number in the design) are set right after making it."""
 
@@ -328,6 +375,20 @@ class TurnBuilder(Builder):
         self.turns.leave(self.p.arm.name)
         raise GaveUp(text)
 
+    _for: Brick | None = None                             # the brick it is busy with
+
+    def make_way(self) -> None:
+        """Out of the other arm's way, and back once the plate is this one's."""
+        self.rise()
+        self.aside()
+        if self._for is None:                             # still looking round: look_round gives the plate back
+            self._since, self._away = None, True          # home already
+            self._enter(self.p.arm.name, None)
+            self._away = False
+        else:
+            self._at_plate(self._for)
+        self.back()
+
     def claim(self, brick: Brick) -> None:
         if self.turns.plate != self.p.arm.name:           # nobody checked on paper whether the arms fit there together
             self.aside()
@@ -335,6 +396,7 @@ class TurnBuilder(Builder):
             self.back()
 
     def place(self, brick: Brick, loose: Loose) -> Placed:
+        self._for = brick
         if not any(np.linalg.norm(t - loose.center) < 0.02 for t in self.tight):
             return super().place(brick, loose)
         self.p.log("  the next brick is close to the plate: fetching it once the other arm is away")
@@ -390,6 +452,7 @@ class TurnBuilder(Builder):
         return out
 
     def go_on(self, brick: Brick, hand, loose: Loose | None = None) -> Placed:
+        self._for = brick
         if hand[0] == "held" and (loose is not None or self.has_brick(self.p.gripper.state())):
             return super().go_on(brick, hand, loose)      # by way of put
         at = self._at_plate(brick)
@@ -399,16 +462,23 @@ class TurnBuilder(Builder):
         return out
 
     def survey(self, *a, **kw) -> None:
+        self._since, self._away = None, False
         self._enter(self.p.arm.name, None)
+        if self._away:                                    # it went home meanwhile, and from up there no look can be planned
+            self._away = False
+            self.back()
         super().survey(*a, **kw)
         self.turns.leave(self.p.arm.name)
 
     def look_round(self, first: Brick, roughs: list[np.ndarray], spare: list[np.ndarray] = ()) -> list[Loose]:
         """The arm that places the first brick looks at the plate first, the other one at its bricks: at the same time."""
         if not self.turns.doing or self.order[first] == self.turns.doing[0]:
-            return super().look_round(first, roughs, spare)
+            loose = super().look_round(first, roughs, spare)
+            self.turns.leave(self.p.arm.name)             # it has the plate if it had to make way
+            return loose
         self.turn, dist, same = self.one_view(first, roughs)
         turn, loose = self.turn, self.look_all(roughs, spare, dist if same else None)
+        self.turns.leave(self.p.arm.name)
         if first.layer:                                   # it will feel the bricks below: they have to be on first
             self._at_plate(first)
         self.survey(first.middle, turn, dist, first.touch(self.built), first.layer, first.turn)
@@ -605,7 +675,7 @@ FINE, UNSURE, WRONG = "fine", "unsure", "wrong"
 
 def go_over(b: TurnBuilder, mine: list[int]) -> dict[int, tuple[str, str]]:
     """Look at each of these bricks and feel its height. Number -> (FINE, UNSURE or WRONG, why)."""
-    design, out = b.turns.design, {}
+    design, out, unseen, beside = b.turns.design, {}, set(), {}
     b.built = [design[i] for i in sorted(b.turns.done)]
     b.rise()
     b.p.gripper.begin(1000)
@@ -613,9 +683,14 @@ def go_over(b: TurnBuilder, mine: list[int]) -> dict[int, tuple[str, str]]:
         try:
             at = b.look_on(design[k])
             why = b.other_colour(design[k], at) or b.off(design[k], at)
-            out[k] = (FINE, "") if not why else (WRONG, why) if b.sure else (UNSURE, f"others of its colour touch it; the camera thinks {why}")
+            if why and b.sure and not b.other_colour(design[k], at) and b.between_studs(design[k], at):
+                out[k], beside[k] = (UNSURE, f"the camera thinks {why}, where there are no studs; its height was"), why
+            else:
+                out[k] = (FINE, "") if not why else (WRONG, why) if b.sure else (UNSURE, f"others of its colour touch it; the camera thinks {why}")
         except (VisionError, LimitError) as e:            # Missing too: a reflection can hide it. Feeling for it settles that
             out[k] = (UNSURE, f"the camera can't tell: {e}")
+            if isinstance(e, Missing):
+                unseen.add(k)
     for k in mine:
         if out[k][0] == WRONG:
             continue
@@ -623,12 +698,17 @@ def go_over(b: TurnBuilder, mine: list[int]) -> dict[int, tuple[str, str]]:
             high = b.touch(design[k])
         except Missing:
             out[k] = (WRONG, "there is nothing to feel at its height")
+            b.known[place_of(design[k])] = "empty"        # felt once is enough
             continue
         except LimitError as e:
             high = None
             out[k] = (UNSURE, f"{out[k][1]} its height can't be felt: {e}".strip())
         if high is not None and not is_down(high):
             out[k] = (WRONG, f"its top is {high * 1000:+.1f} mm off")
+        elif high is None and k in unseen:
+            out[k] = (WRONG, "no brick is to be seen there from any side, and there is no room to feel for it")
+        elif high is None and k in beside:                # only its height could have shown that the camera is wrong
+            out[k] = (WRONG, f"{beside[k]}, and its height can't be felt")
     b.rise()
     return out
 
@@ -1031,11 +1111,12 @@ def run(a) -> int:
             if grip and not grip.state().initialized:
                 raise ArmError(f"{n}'s gripper needs starting up: ur gripper {n} init")
             plate, z = plate_grid(cals[n])
-            p = Picker(arm, st.enter_context(OnDemand(cals[n].camera)), grip, cals[n], _tcp_offset(arm), lambda s: True,
+            p = TurnPicker(arm, st.enter_context(OnDemand(cals[n].camera)), grip, cals[n], _tcp_offset(arm), lambda s: True,
                        workspace=_pick_workspace(cals[n], starts[n]), joint_speed=a.speed, log=lambda s, n=n: log(f"{n}: {s}"))
             p.ws.own = scene.alone(n)
             b = builders[n] = TurnBuilder(p, plate, z, learned_offset(n))
             b.order, b.mends = {d: k for k, d in enumerate(design)}, MENDS
+            p.make_way, p.at_plate = b.make_way, lambda b=b, n=n: b.turns.plate == n
         middle = (inverse(T_table_bench(cals["left"])) @ np.r_[builders["left"].plate.at(15.5, 15.5), 0, 1])[:2]
 
         def over(n: str) -> bool:
